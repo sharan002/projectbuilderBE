@@ -260,6 +260,134 @@ def _check_js_imports(files: dict[str, str], r: Report) -> None:
                 r.errors.append(f"{path}: imports package `{name}`, which is not listed in {pkg[0]}.")
 
 
+# Import name -> distribution name (normalised) where they differ.
+PY_IMPORT_TO_DIST = {
+    "jwt": "pyjwt", "jose": "python_jose", "dotenv": "python_dotenv", "multipart": "python_multipart",
+    "yaml": "pyyaml", "bs4": "beautifulsoup4", "pil": "pillow", "sklearn": "scikit_learn",
+    "cv2": "opencv_python", "dateutil": "python_dateutil", "docx": "python_docx", "pptx": "python_pptx",
+    "mysqldb": "mysqlclient", "psycopg2": "psycopg2", "rest_framework": "djangorestframework",
+    "corsheaders": "django_cors_headers", "socketio": "python_socketio", "crypto": "pycryptodome",
+    "serial": "pyserial", "telegram": "python_telegram_bot", "magic": "python_magic", "fitz": "pymupdf",
+    "google": "", "mysql": "mysql_connector_python", "pymysql": "pymysql",
+    "email_validator": "email_validator", "pydantic_settings": "pydantic_settings", "websockets": "websockets",
+}
+# Packages other packages pull in, so importing them without listing them is fine.
+PY_TRANSITIVE = {
+    "fastapi": {"starlette", "pydantic", "typing_extensions", "anyio", "pydantic_core"},
+    "flask": {"werkzeug", "jinja2", "itsdangerous", "click", "markupsafe", "blinker"},
+    "django": {"asgiref", "sqlparse"},
+    "pymongo": {"bson", "gridfs"},
+    "motor": {"pymongo", "bson", "gridfs"},
+    "uvicorn": {"click", "h11"},
+    "scikit_learn": {"numpy", "scipy", "joblib", "threadpoolctl"},
+    "pandas": {"numpy", "dateutil", "pytz"},
+    "matplotlib": {"numpy", "pil", "dateutil"},
+    "seaborn": {"numpy", "pandas", "matplotlib"},
+    "streamlit": {"numpy", "pandas", "altair", "requests", "pil", "pyarrow", "click", "protobuf", "tornado"},
+    "requests": {"urllib3", "idna", "certifi", "charset_normalizer"},
+    "httpx": {"anyio", "idna", "certifi", "httpcore", "sniffio"},
+    "python_jose": {"ecdsa", "rsa", "pyasn1"},
+    "flask_sqlalchemy": {"sqlalchemy", "flask"},
+    "flask_cors": {"flask"},
+    "flask_login": {"flask", "werkzeug"},
+    "flask_jwt_extended": {"flask", "jwt", "werkzeug"},
+    "pydantic": {"typing_extensions", "pydantic_core"},
+    "tensorflow": {"numpy", "keras", "h5py"},
+    "transformers": {"numpy", "requests", "tqdm", "yaml", "huggingface_hub"},
+    "nltk": {"tqdm", "click", "joblib", "regex"},
+    "djangorestframework": {"django"},
+    "passlib": set(),
+    "gunicorn": {"packaging"},
+    "sqlmodel": {"sqlalchemy", "pydantic"},
+    "xgboost": {"numpy", "scipy"},
+    "plotly": {"packaging"},
+}
+
+
+def _norm_dist(name: str) -> str:
+    return re.sub(r"[-.]+", "_", name.strip().lower())
+
+
+def _requirements(text: str) -> set[str] | None:
+    names = set()
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("-"):
+            return None  # -r / -e / --index-url: too indirect to check reliably
+        names.add(_norm_dist(re.split(r"[=<>~!\[ ;@]", line, maxsplit=1)[0]))
+    return names
+
+
+def _check_py_imports(files: dict[str, str], r: Report) -> None:
+    import ast
+    import sys
+
+    stdlib = {m.lower() for m in getattr(sys, "stdlib_module_names", ())} | {"__future__"}
+    req_dirs = {posixpath.dirname(p): p for p in files if posixpath.basename(p) == "requirements.txt"}
+    if not req_dirs:
+        return
+    # Any folder or module name in the project counts as local.
+    local = set()
+    for p in files:
+        parts = p.split("/")
+        local.update(x.lower() for x in parts[:-1])
+        if p.endswith(".py"):
+            local.add(parts[-1][:-3].lower())
+    reported: set[tuple[str, str]] = set()
+    for path, content in files.items():
+        if not path.endswith(".py"):
+            continue
+        d = posixpath.dirname(path)
+        req_path = None
+        while True:
+            if d in req_dirs:
+                req_path = req_dirs[d]
+                break
+            if not d:
+                break
+            d = posixpath.dirname(d)
+        if req_path is None:
+            continue
+        reqs = _requirements(files[req_path])
+        if reqs is None:
+            continue
+        provided = set(reqs)
+        for dist in reqs:
+            provided |= PY_TRANSITIVE.get(dist, set())
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            else:
+                continue
+            for full in names:
+                top = full.split(".")[0].lower()
+                if top in stdlib or top in local or top.startswith("_"):
+                    continue
+                dist = PY_IMPORT_TO_DIST.get(top, top)
+                if not dist or dist in provided or top in provided:
+                    continue
+                if dist == "opencv_python" and provided & {"opencv_python_headless", "opencv_contrib_python"}:
+                    continue
+                if dist == "psycopg2" and "psycopg2_binary" in provided:
+                    continue
+                key = (req_path, top)
+                if key in reported:
+                    continue
+                reported.add(key)
+                r.warnings.append(
+                    f"{path}: imports `{top}` but {req_path} has no matching package "
+                    f"(expected `{dist.replace('_', '-')}`); the container will fail at startup unless it is installed."
+                )
+
+
 def validate(files: dict[str, str]) -> Report:
     r = Report()
     if not files:
@@ -309,4 +437,5 @@ def validate(files: dict[str, str]) -> Report:
                 pass
 
     _check_js_imports(files, r)
+    _check_py_imports(files, r)
     return r

@@ -1,3 +1,5 @@
+import json
+import logging
 from functools import lru_cache
 from pathlib import Path
 
@@ -10,6 +12,27 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 load_dotenv(Path.cwd() / ".env")
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
+log = logging.getLogger("config")
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+# Models that accept the server-side refusal fallback (`fallbacks: "default"`).
+FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
+
+# Approximate list prices in USD per million tokens: (input, output, cache read).
+# Cache writes are billed at 1.25x input (5-minute TTL) or 2x input (1-hour TTL).
+# Used only for the cost estimate shown in the UI; check current pricing on claude.com.
+PRICING = {
+    "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-opus-5": (5.0, 25.0, 0.50),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
+    "claude-sonnet-5": (2.0, 10.0, 0.20),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
+    "claude-fable-5-1": (10.0, 50.0, 0.25),
+}
+WEB_SEARCH_USD_PER_REQUEST = 0.01
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -20,15 +43,38 @@ class Settings(BaseSettings):
 
     # Claude. Credentials come from ANTHROPIC_API_KEY (read by the SDK itself).
     claude_model: str = "claude-opus-5-5"
-    # low | medium | high | xhigh | max. "high" is a good balance for multi-file code generation.
+    # Extra models the counsellor may pick per run (comma-separated). The default model is always allowed.
+    claude_model_choices: str = "claude-opus-5-5,claude-sonnet-5-5"
+    # low | medium | high | xhigh | max. Default effort for full builds.
     claude_effort: str = "high"
+    # Default effort for change requests, plans and questions (usually smaller tasks). Empty = same as builds.
+    claude_edit_effort: str = "medium"
     claude_max_tokens: int = 64000
     # Server-side refusal fallback (beta). Set to false if your account/platform rejects it.
     claude_use_fallbacks: bool = True
+    # Prompt-cache lifetime: "auto" (1h for builds, whose turns can run past 5 minutes; 5m otherwise), "5m" or "1h".
+    claude_cache_ttl: str = "auto"
+
+    # Server tools. When allowed, the counsellor can switch web search/fetch on per run.
+    allow_web_tools: bool = True
+    web_search_max_uses: int = 5
+    web_fetch_max_uses: int = 3
+
+    # Remote MCP servers Claude can call through the MCP connector, as a JSON list:
+    # [{"name": "docs", "url": "https://example.com/mcp", "authorization_token": "...", "allowed_tools": ["search"]}]
+    mcp_servers: str = ""
 
     # Agent loop limits
     max_agent_turns: int = 90
     max_finish_nudges: int = 4
+    max_pause_resumes: int = 6
+
+    # Project map sent at the start of change/plan/ask runs (characters).
+    project_map_max_chars: int = 24000
+
+    # Attachments (screenshots, PDFs, text) counsellors can add to a project or a change request.
+    max_attachment_mb: int = 8
+    max_attachments_per_run: int = 6
 
     # Optional: let the agent run `docker compose build` on the generated project before finishing.
     # Requires the Docker socket to be mounted into the backend container (see docker-compose.buildcheck.yml).
@@ -36,6 +82,40 @@ class Settings(BaseSettings):
     docker_build_timeout_seconds: int = 900
 
     cors_origins: str = "*"
+
+    # ---------------------------------------------------------------- derived helpers
+
+    def model_choices(self) -> list[str]:
+        out = [self.claude_model]
+        for m in self.claude_model_choices.split(","):
+            m = m.strip()
+            if m and m not in out:
+                out.append(m)
+        return out
+
+    def default_effort(self, mode: str) -> str:
+        if mode == "build":
+            return self.claude_effort
+        return self.claude_edit_effort or self.claude_effort
+
+    def cache_ttl(self, mode: str) -> str:
+        if self.claude_cache_ttl in ("5m", "1h"):
+            return self.claude_cache_ttl
+        return "1h" if mode == "build" else "5m"
+
+    def mcp_server_list(self) -> list[dict]:
+        if not self.mcp_servers.strip():
+            return []
+        try:
+            data = json.loads(self.mcp_servers)
+        except json.JSONDecodeError as e:
+            log.error("MCP_SERVERS is not valid JSON (%s); MCP connectors disabled.", e)
+            return []
+        servers = []
+        for s in data if isinstance(data, list) else []:
+            if isinstance(s, dict) and s.get("name") and s.get("url"):
+                servers.append(s)
+        return servers
 
 
 @lru_cache

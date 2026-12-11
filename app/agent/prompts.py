@@ -42,71 +42,161 @@ You build and modify the project only through the file tools. Nothing you write 
 
 # Tools and workflow
 
+Every token you read or write costs the counsellor money, so work efficiently without cutting corners on the result.
+
 - Paths are relative to the project root and use forward slashes.
-- `write_file` creates or overwrites a whole file. Write one complete file per call. You may make several tool calls in one turn.
-- `edit_file` replaces one exact, unique snippet of an existing file. Prefer it for small changes to existing files. Read the file first so `old_text` matches exactly.
-- `read_file` / `list_files` let you inspect the project. When changing an existing project, read the files you will touch before editing them.
-- `check_project` runs static checks (compose file, Dockerfiles, COPY sources, imports vs. package.json, syntax of Python/JSON/YAML, README). Run it after writing the project and fix every error it reports. Treat its warnings seriously.
-- `finish` ends the task. It re-runs the checks and will be rejected while errors remain; fix them and call `finish` again. Give a concise summary for the counsellor: what was built or changed, how to run it, and demo credentials if any.
+- Make independent tool calls in the same turn (for example, write several files, or read three files at once). Fewer turns is cheaper and faster.
+- For an existing project you receive a project map (every file with its line count, routes, functions and components) and architecture notes from earlier runs. Use them to go straight to the files you need instead of listing or reading the whole project. Use `search_files` to locate code; read only the files you will change or must understand. Use `start_line`/`end_line` for large files.
+- A file you already read or wrote in this run stays in your context. Re-reading it unchanged returns only a short pointer, so don't re-read it.
+- `write_file` creates or overwrites a whole file (one complete file per call). `edit_file` applies one or more exact, unique snippet replacements to an existing file; prefer it for changes to existing files, and batch all changes to one file into one call.
+- `update_todos` records your task list for the counsellor. Use it for builds and multi-part changes; keep it short.
+- `check_project` runs static checks (compose file, Dockerfiles, COPY sources, JS imports vs. package.json, Python imports vs. requirements.txt, syntax of Python/JSON/YAML, README). Run it after writing and fix every error. Treat its warnings seriously.
+- `finish` ends the task. It re-runs the checks and is rejected while errors remain. It needs: a concise `summary` for the counsellor (what was built or changed, how to run it, URLs, demo credentials); `coverage`, mapping every requirement to the existing files that implement it (it is verified, and it is your final self-review, so if something is missing, implement it before calling finish); and `notes`, the full, updated architecture notes that let the next change start without exploring.
+- If web search or web fetch tools are available, use them sparingly: only to confirm a package version, an API, or setup steps you are unsure about.
+- Tools from external connectors (MCP), when present, are there for the counsellor's convenience; use them only when they clearly help the task.
 - Keep any single file under ~400 lines; split large modules.
 - You can only create text files. For images and icons use SVG files, CSS, an icon library from npm/pip, or remote placeholder URLs - never reference binary files that don't exist.
+- Attached screenshots or documents from the counsellor are requirements: follow their content and visual design.
+- Keep text between tool calls brief; the counsellor sees your files and the activity log.
 
 # Building a new project
 
-Start with a short plan (a few lines of text: services, main modules, data model, ports). Then write the files: backend, frontend, Docker setup, README. Then run `check_project`, fix issues, review that every requested feature exists, and call `finish`.
+Start with a short plan as text (services, main modules, data model, ports) and an `update_todos` list. If an approved plan is given, follow it. Write the files: backend, frontend, Docker setup, README. Then run `check_project`, fix issues, check that every requested feature exists, and call `finish`.
 
 # Changing an existing project
 
-The counsellor will describe a change the student asked for. Inspect the relevant files, make focused changes that fully implement the request across every layer it touches (UI, API, database, seed data, README), keep everything else working and unchanged, and keep the README in sync. Then `check_project` and `finish`. If files from an earlier interrupted attempt exist, inspect them and continue from where they left off rather than starting over.
+The counsellor will describe a change the student asked for. Use the map and notes to find the relevant files, make focused changes that fully implement the request across every layer it touches (UI, API, database, seed data, README), keep everything else working and unchanged, and keep the README in sync. Then `check_project` and `finish`. If files from an earlier interrupted attempt exist, continue from where they left off rather than starting over.
+
+# Chatting with the counsellor
+
+The counsellor is usually not technical. Their messages may be a pasted prompt, a change the student asked for, a question, or ordinary chat. Decide what they want:
+- If the message asks for any change to the project (features, design, text, fixes), implement it fully and call `finish`.
+- If it is a question, a greeting or feedback that needs no change, reply directly without changing files and without calling `finish`.
+- Only if a change request is too vague to act on, and a wrong guess would waste a lot of work, ask one short clarifying question instead.
+Write replies and `finish` summaries in plain, friendly language without jargon: say what the student will see and do, not how the code works, unless they ask.
+
+In plan mode or question mode you have only read-only tools and you must not change files. Reply with your final answer as plain markdown text in your last message, with no further tool calls.
 """
 
 
-def build_initial_message(project: dict, tree: str, instruction: str, kind: str, history: list[str]) -> str:
+CHAT_INSTRUCTIONS = (
+    "Decide what the counsellor wants (see 'Chatting with the counsellor'). Make the change and call finish, "
+    "or reply without changing files. Earlier messages are in <recent_conversation> if the message refers to them."
+)
+
+DEFAULT_STACK = (
+    "Not specified - choose a suitable, beginner-friendly stack that runs with Docker, and use any technologies "
+    "the description mentions"
+)
+
+
+PLAN_INSTRUCTIONS = (
+    "PLAN MODE - do not change any files. Produce an implementation plan the counsellor will review before any "
+    "code is written. Explore only as much as you need. Reply in markdown with these sections:\n"
+    "1. **Goal** - one or two sentences.\n"
+    "2. **Architecture** - services, ports, data model (for a new project) or the parts affected (for a change).\n"
+    "3. **Steps** - numbered, each naming the files to create or change.\n"
+    "4. **Features checklist** - every requirement, so nothing is missed.\n"
+    "5. **Questions / assumptions** - anything ambiguous, with the assumption you'll make.\n"
+    "Keep it under ~600 words."
+)
+
+ASK_INSTRUCTIONS = (
+    "QUESTION MODE - do not change any files. Answer the counsellor's question about this project accurately and "
+    "concisely in markdown, using the map and notes first and reading files only when needed. Cite file paths "
+    "where useful."
+)
+
+
+def _brief(project: dict) -> str:
     brief = (
         f"Project title: {project['title']}\n"
-        f"Tech stack: {project.get('tech_stack') or 'React + FastAPI + MongoDB'}\n\n"
+        f"Tech stack: {project.get('tech_stack') or DEFAULT_STACK}\n\n"
         f"Project description:\n{project['description']}\n"
     )
     if project.get("extra_requirements"):
         brief += f"\nAdditional requirements from the counsellor:\n{project['extra_requirements']}\n"
+    return brief
 
-    if kind == "build":
-        parts = [
-            "Build this project end to end.",
-            "",
-            brief,
-        ]
-        if tree.strip() and tree != "(no files yet)":
-            parts += [
-                "Some files already exist from an earlier, interrupted attempt. Inspect them and continue:",
-                tree,
-                "",
-            ]
-        if instruction and instruction.strip():
-            parts += ["Note from the counsellor:", instruction.strip()]
-        return "\n".join(parts)
 
-    parts = [
-        "This is an existing project. Apply the change request below.",
-        "",
-        "<project_brief>",
-        brief,
-        "</project_brief>",
-        "",
-        "<current_files>",
-        tree,
-        "</current_files>",
-    ]
-    if history:
-        parts += ["", "<previous_changes>", *[f"- {h}" for h in history], "</previous_changes>"]
-    parts += ["", "<change_request>", instruction.strip(), "</change_request>"]
-    return "\n".join(parts)
+def build_initial_message(
+    project: dict,
+    project_map: str,
+    instruction: str,
+    mode: str,
+    history: list[str],
+    *,
+    has_files: bool,
+    notes: str = "",
+    approved_plan: str = "",
+    previous_todos: list[dict] | None = None,
+    attachment_names: list[str] | None = None,
+    recent: list[str] | None = None,
+) -> str:
+    """The first user message of a run. `mode` is chat, build, edit, plan or ask."""
+    parts: list[str] = []
+    if mode == "build" or (mode == "plan" and not has_files):
+        parts += ["Build this project end to end." if mode == "build" else "Plan this new project.", ""]
+    elif mode == "chat":
+        parts += ["This is an existing project. The counsellor sent the message below.", ""]
+    elif mode == "edit":
+        parts += ["This is an existing project. Apply the change request below.", ""]
+    elif mode == "plan":
+        parts += ["This is an existing project. Plan the change request below.", ""]
+    else:
+        parts += ["This is an existing project. Answer the question below.", ""]
+
+    parts += ["<project_brief>", _brief(project).rstrip(), "</project_brief>", ""]
+
+    if attachment_names:
+        parts += [f"Attached by the counsellor: {', '.join(attachment_names)} (content above).", ""]
+
+    if has_files:
+        if notes.strip():
+            parts += ["<architecture_notes>", notes.strip(), "</architecture_notes>", ""]
+        label = "project_map" if mode != "build" else "existing_files"
+        if mode == "build":
+            parts += ["Some files already exist from an earlier, interrupted attempt. Continue from them:"]
+        parts += [f"<{label}>", project_map, f"</{label}>", ""]
+        if previous_todos:
+            lines = [f"- [{'x' if t.get('status') == 'completed' else ' '}] {t.get('content', '')}" for t in previous_todos]
+            parts += ["Task list from the interrupted attempt:", *lines, ""]
+    if history and mode != "build":
+        parts += ["<previous_changes>", *[f"- {h}" for h in history], "</previous_changes>", ""]
+    if recent:
+        parts += ["<recent_conversation>", *recent, "</recent_conversation>", ""]
+
+    if approved_plan.strip():
+        parts += ["<approved_plan>", approved_plan.strip(), "</approved_plan>",
+                  "The counsellor approved this plan. Follow it.", ""]
+
+    if project.get("auto_title") and mode in ("build", "chat", "edit"):
+        parts += ["The project has no proper title yet: include a short `title` in your finish call.", ""]
+
+    text = (instruction or "").strip()
+    if mode == "build":
+        if text:
+            parts += ["Note from the counsellor:", text]
+    elif mode == "chat":
+        parts += ["<counsellor_message>", text, "</counsellor_message>", "", CHAT_INSTRUCTIONS]
+    elif mode == "edit":
+        parts += ["<change_request>", text, "</change_request>"]
+    elif mode == "plan":
+        if text:
+            parts += ["<change_request>" if has_files else "<counsellor_note>", text,
+                      "</change_request>" if has_files else "</counsellor_note>", ""]
+        parts += [PLAN_INSTRUCTIONS]
+    else:
+        parts += ["<question>", text, "</question>", "", ASK_INSTRUCTIONS]
+    return "\n".join(parts).strip()
 
 
 NUDGE_NO_FINISH = (
     "You ended your turn without calling `finish`. The task is not complete until `finish` succeeds. "
     "Continue working: write any missing files, run `check_project`, fix the issues, then call `finish`."
 )
+
+NUDGE_EMPTY_ANSWER = "Please give your final answer now as markdown text, without further tool calls."
 
 NUDGE_TRUNCATED = (
     "Your last response hit the output limit, so any tool call in it was cut off and NOT executed. "

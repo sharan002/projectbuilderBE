@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import difflib
 import json
 import logging
 import os
@@ -13,11 +16,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pymongo import ReturnDocument
 
-from .agent.runner import manager
+from .agent.runner import RUN_MODES, manager
 from .agent.workspace import WorkspaceError, normalize_path
-from .config import get_settings
+from .config import EFFORTS, get_settings
 from .db import close_db, get_db, init_db
-from .schemas import FileWrite, ProjectCreate, ProjectUpdate, RunCreate
+from .schemas import AttachmentCreate, FileWrite, ProjectCreate, ProjectUpdate, RunCreate
 from .services.zipper import build_zip, read_zip, slugify
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -25,6 +28,16 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+ALLOWED_ATTACHMENT_TYPES = {
+    "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf",
+    "text/plain", "text/markdown", "text/csv", "application/json",
+}
+
+# Versions are immutable, so their unzipped files can be cached in memory for the diff viewer.
+_VERSION_FILES_CACHE: dict[tuple[str, int], dict[str, str]] = {}
+_VERSION_FILES_CACHE_MAX = 24
 
 
 @asynccontextmanager
@@ -62,6 +75,20 @@ def serialize(doc: dict | None) -> dict | None:
     return out
 
 
+def title_from_description(text: str) -> str:
+    """A short title from the first line of a pasted prompt, e.g. "Build a hostel management system..." """
+    import re
+
+    line = next((ln for ln in text.splitlines() if ln.strip()), text).strip()
+    line = re.sub(r"^[#>*\-\s]+|[*_`]+", "", line)
+    line = re.sub(r"^(please\s+)?(build|create|make|develop|design|generate)\s+(me\s+)?(an?|the)?\s*", "", line, flags=re.I)
+    line = re.split(r"(?<=[.!?:])\s|\s(?:that|which|where|with|for|using)\s", line, maxsplit=1)[0].strip(" .:!?,")
+    if len(line) > 60:
+        line = line[:60].rsplit(" ", 1)[0]
+    title = line[:1].upper() + line[1:] if line else "Untitled project"
+    return title if len(title) >= 2 else "Untitled project"
+
+
 async def get_project_or_404(project_id: str) -> dict:
     project = await get_db().projects.find_one({"_id": project_id})
     if not project:
@@ -97,6 +124,13 @@ async def config():
         "effort": s.claude_effort,
         "api_key_configured": bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")),
         "docker_build_check": s.enable_docker_build_check,
+        "model_choices": s.model_choices(),
+        "efforts": list(EFFORTS),
+        "default_effort": {m: s.default_effort(m) for m in RUN_MODES},
+        "web_tools": s.allow_web_tools,
+        "mcp_servers": [srv["name"] for srv in s.mcp_server_list()],
+        "max_attachment_mb": s.max_attachment_mb,
+        "max_attachments_per_run": s.max_attachments_per_run,
     }
 
 
@@ -114,9 +148,10 @@ async def create_project(body: ProjectCreate):
     db = get_db()
     project = {
         "_id": uuid.uuid4().hex,
-        "title": body.title.strip(),
+        "title": body.title.strip() or title_from_description(body.description),
+        "auto_title": not body.title.strip(),  # Claude names the project after the first build
         "description": body.description.strip(),
-        "tech_stack": body.tech_stack.strip() or "React + FastAPI + MongoDB",
+        "tech_stack": body.tech_stack.strip(),
         "extra_requirements": body.extra_requirements.strip(),
         "student_name": body.student_name.strip(),
         "status": "new",
@@ -144,8 +179,10 @@ async def get_project(project_id: str):
 
 @app.patch("/api/projects/{project_id}")
 async def update_project(project_id: str, body: ProjectUpdate):
-    await get_project_or_404(project_id)
+    project = await get_project_or_404(project_id)
     changes = {k: v.strip() for k, v in body.model_dump(exclude_none=True).items()}
+    if "title" in changes and changes["title"] != project.get("title"):
+        changes["auto_title"] = False  # renamed by hand: keep the counsellor's title
     if changes:
         changes["updated_at"] = now()
         await get_db().projects.update_one({"_id": project_id}, {"$set": changes})
@@ -160,7 +197,7 @@ async def delete_project(project_id: str):
     await asyncio.sleep(0.2)
     run_ids = [r["_id"] async for r in db.runs.find({"project_id": project_id}, {"_id": 1})]
     await db.run_events.delete_many({"run_id": {"$in": run_ids}})
-    for coll in ("files", "messages", "runs", "versions"):
+    for coll in ("files", "messages", "runs", "versions", "attachments"):
         await db[coll].delete_many({"project_id": project_id})
     await db.projects.delete_one({"_id": project_id})
     return Response(status_code=204)
@@ -238,14 +275,28 @@ async def list_runs(project_id: str):
 async def start_run(project_id: str, body: RunCreate):
     project = await get_project_or_404(project_id)
     kind = body.kind
-    if kind == "edit" and not body.instruction.strip():
-        raise HTTPException(400, "Describe the change you want.")
-    if kind == "edit" and project.get("current_version", 0) == 0 and not await get_db().files.count_documents(
-        {"project_id": project_id}, limit=1
-    ):
-        kind = "build"
+    has_files = bool(await get_db().files.count_documents({"project_id": project_id}, limit=1))
+    if kind in ("chat", "edit") and not body.instruction.strip() and not body.approved_plan.strip():
+        raise HTTPException(400, "Type a message.")
+    if kind == "ask":
+        if not body.instruction.strip():
+            raise HTTPException(400, "Type your question.")
+        if not has_files:
+            raise HTTPException(400, "This project has no files yet. Build it first, or use Plan.")
+    if kind in ("chat", "edit") and project.get("current_version", 0) == 0 and not has_files:
+        kind = "build"  # nothing built yet: the message becomes a note for the build
+    options = {
+        "model": body.model,
+        "effort": body.effort,
+        "web": body.web,
+        "mcp": body.mcp,
+        "approved_plan": body.approved_plan,
+        "attachment_ids": body.attachment_ids,
+    }
     try:
-        run = await manager.start(project, kind, body.instruction)
+        run = await manager.start(project, kind, body.instruction, options)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return serialize(run)
@@ -404,3 +455,115 @@ async def save_version(project_id: str):
          "version": new_version, "run_id": None, "created_at": now()}
     )
     return {"version": new_version}
+
+
+# ---------------------------------------------------------------- attachments
+
+
+@app.post("/api/projects/{project_id}/attachments", status_code=201)
+async def upload_attachment(project_id: str, body: AttachmentCreate):
+    await get_project_or_404(project_id)
+    s = get_settings()
+    media_type = body.media_type.lower().split(";")[0].strip()
+    if media_type.startswith("text/") and media_type not in ALLOWED_ATTACHMENT_TYPES:
+        media_type = "text/plain"
+    if media_type not in ALLOWED_ATTACHMENT_TYPES:
+        raise HTTPException(400, "Attach images (PNG, JPEG, GIF, WebP), PDFs or text files (txt, md, csv, json).")
+    try:
+        data = base64.b64decode(body.data_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "Attachment data is not valid base64.")
+    if len(data) > s.max_attachment_mb * 1024 * 1024:
+        raise HTTPException(413, f"Attachments are limited to {s.max_attachment_mb} MB.")
+    if media_type.startswith("image/") and len(data) > 5 * 1024 * 1024:
+        raise HTTPException(413, "Images are limited to 5 MB.")
+    if body.scope == "project":
+        count = await get_db().attachments.count_documents({"project_id": project_id, "scope": "project"})
+        if count >= s.max_attachments_per_run:
+            raise HTTPException(400, f"A project can have at most {s.max_attachments_per_run} brief attachments.")
+    doc = {
+        "_id": uuid.uuid4().hex,
+        "project_id": project_id,
+        "name": body.name.strip()[:200],
+        "media_type": media_type,
+        "size": len(data),
+        "scope": body.scope,
+        "run_id": None,
+        "data": data,
+        "created_at": now(),
+    }
+    await get_db().attachments.insert_one(doc)
+    return serialize({k: v for k, v in doc.items() if k != "data"})
+
+
+@app.get("/api/projects/{project_id}/attachments")
+async def list_attachments(project_id: str, scope: str = "project"):
+    cursor = get_db().attachments.find({"project_id": project_id, "scope": scope}, {"data": 0}).sort("created_at", 1)
+    return [serialize(a) async for a in cursor]
+
+
+@app.get("/api/attachments/{attachment_id}")
+async def get_attachment(attachment_id: str):
+    a = await get_db().attachments.find_one({"_id": attachment_id})
+    if not a:
+        raise HTTPException(404, "Attachment not found")
+    safe_name = "".join(ch if ch.isalnum() or ch in "._- " else "_" for ch in a["name"])[:120] or "attachment"
+    return Response(content=bytes(a["data"]), media_type=a["media_type"],
+                    headers={"Content-Disposition": f'inline; filename="{safe_name}"',
+                             "X-Content-Type-Options": "nosniff"})
+
+
+@app.delete("/api/attachments/{attachment_id}", status_code=204)
+async def delete_attachment(attachment_id: str):
+    res = await get_db().attachments.delete_one({"_id": attachment_id, "run_id": None})
+    if not res.deleted_count:
+        raise HTTPException(404, "Attachment not found or already used by a run.")
+    return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- version diffs
+
+
+async def version_files(project_id: str, version: int) -> dict[str, str]:
+    if version <= 0:
+        return {}
+    key = (project_id, version)
+    if key in _VERSION_FILES_CACHE:
+        return _VERSION_FILES_CACHE[key]
+    v = await get_db().versions.find_one({"project_id": project_id, "version": version}, {"zip": 1})
+    if not v or not v.get("zip"):
+        raise HTTPException(404, f"Version {version} not found or too large to store.")
+    files = read_zip(bytes(v["zip"]))
+    if len(_VERSION_FILES_CACHE) >= _VERSION_FILES_CACHE_MAX:
+        _VERSION_FILES_CACHE.pop(next(iter(_VERSION_FILES_CACHE)))
+    _VERSION_FILES_CACHE[key] = files
+    return files
+
+
+@app.get("/api/projects/{project_id}/versions/{version}/changes")
+async def version_changes(project_id: str, version: int, against: int | None = None):
+    """Files added, removed or modified in `version` compared with `against` (default: the version before)."""
+    await get_project_or_404(project_id)
+    base = version - 1 if against is None else against
+    new, old = await version_files(project_id, version), await version_files(project_id, base)
+    changes = []
+    for path in sorted(set(new) | set(old)):
+        a, b = old.get(path), new.get(path)
+        if a == b:
+            continue
+        status = "added" if a is None else ("removed" if b is None else "modified")
+        adds = dels = 0
+        for line in difflib.unified_diff((a or "").splitlines(), (b or "").splitlines(), lineterm="", n=0):
+            if line.startswith("+") and not line.startswith("+++"):
+                adds += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                dels += 1
+        changes.append({"path": path, "status": status, "additions": adds, "deletions": dels})
+    return {"version": version, "against": base, "files": changes}
+
+
+@app.get("/api/projects/{project_id}/versions/{version}/diff")
+async def version_file_diff(project_id: str, version: int, path: str = Query(...), against: int | None = None):
+    base = version - 1 if against is None else against
+    new, old = await version_files(project_id, version), await version_files(project_id, base)
+    return {"path": path, "old": old.get(path, ""), "new": new.get(path, "")}
