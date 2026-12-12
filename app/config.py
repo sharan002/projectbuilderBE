@@ -83,7 +83,33 @@ class Settings(BaseSettings):
 
     cors_origins: str = "*"
 
+    # ---------------------------------------------------------------- student portal
+
+    # Signs login cookies. Empty: a random secret is generated once and kept in MongoDB.
+    app_secret: str = ""
+    # Mark cookies Secure (set true when the app is served over HTTPS).
+    cookie_secure: bool = False
+    session_days: int = 14
+
+    # Files (college templates, generated PPTs, reports, project ZIPs). S3 when USE_S3 is true,
+    # otherwise the local folder STORAGE_DIR. S3 credentials come from AWS_ACCESS_KEY_ID /
+    # AWS_SECRET_ACCESS_KEY (read by boto3 itself).
+    use_s3: bool = False
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    s3_prefix: str = "project-review-portal"
+    storage_dir: str = str(Path(__file__).resolve().parents[1] / "storage")
+    max_upload_mb: int = 50
+    max_papers: int = 5
+
+    # Model and effort used to write presentation and report content. Empty model = CLAUDE_MODEL.
+    portal_model: str = ""
+    portal_effort: str = "medium"
+
     # ---------------------------------------------------------------- derived helpers
+
+    def content_model(self) -> str:
+        return self.portal_model or self.claude_model
 
     def model_choices(self) -> list[str]:
         out = [self.claude_model]

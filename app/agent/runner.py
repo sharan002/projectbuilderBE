@@ -104,6 +104,8 @@ class RunManager:
     def __init__(self):
         self.tasks: dict[str, asyncio.Task] = {}
         self._client: anthropic.AsyncAnthropic | None = None
+        # Called as hook(project_id, run_id, status, version) after every run (the student portal uses it).
+        self.finish_hooks: list = []
 
     @property
     def client(self) -> anthropic.AsyncAnthropic:
@@ -282,6 +284,11 @@ class RunManager:
                  "role": role, "content": content, "version": version, "kind": mode,
                  "coverage": result.get("coverage")}
             )
+            for hook in self.finish_hooks:
+                try:
+                    await hook(project_id, run_id, status, version)
+                except Exception:  # noqa: BLE001 - a hook must never break the run bookkeeping
+                    log.exception("finish hook failed for run %s", run_id)
         finally:
             self.tasks.pop(run_id, None)
 

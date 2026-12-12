@@ -22,6 +22,10 @@ async def init_db() -> None:
     await db.versions.create_index([("project_id", ASCENDING), ("version", DESCENDING)], unique=True)
     await db.projects.create_index([("updated_at", DESCENDING)])
     await db.attachments.create_index([("project_id", ASCENDING), ("created_at", ASCENDING)])
+    # student portal
+    await db.teams.create_index([("phone", ASCENDING)], unique=True)
+    await db.teams.create_index([("updated_at", DESCENDING)])
+    await db.catalog.create_index([("domain", ASCENDING), ("title", ASCENDING)])
 
 
 async def close_db() -> None:

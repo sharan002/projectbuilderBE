@@ -1,0 +1,227 @@
+"""Offline tests for the student portal: PPT and report building, sessions, stages, feature deltas.
+
+Needs python-pptx and python-docx (see requirements.txt). No Claude, MongoDB or S3.
+Run from the backend folder:  python tests/test_portal.py
+"""
+
+import io
+import os
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.portal import pptgen, reportgen  # noqa: E402
+from app.portal.service import default_instruction, feature_delta  # noqa: E402
+from app.portal.stages import STAGE_KEYS, empty_review  # noqa: E402
+
+
+def png(w=40, h=20, rgb=(200, 30, 30)) -> bytes:
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def college_template() -> bytes:
+    """A typical college template: logo + college name on every slide, fields on the title slide."""
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    blank = prs.slide_layouts[6]
+    for i in range(2):
+        s = prs.slides.add_slide(blank)
+        s.shapes.add_picture(io.BytesIO(png()), Inches(0.3), Inches(0.2), Inches(1.2), Inches(0.8))
+        hdr = s.shapes.add_textbox(Inches(1.7), Inches(0.25), Inches(10), Inches(0.7))
+        hdr.text_frame.text = "ABC COLLEGE OF ENGINEERING"
+        hdr.text_frame.paragraphs[0].runs[0].font.size = Pt(24)
+        if i == 0:
+            t = s.shapes.add_textbox(Inches(1), Inches(2.5), Inches(11), Inches(1))
+            t.text_frame.text = "PROJECT TITLE"
+            t.text_frame.paragraphs[0].runs[0].font.size = Pt(36)
+            m = s.shapes.add_textbox(Inches(1), Inches(4), Inches(6), Inches(2))
+            m.text_frame.text = "Team members:\nName (Roll no)"
+            g = s.shapes.add_textbox(Inches(8), Inches(4), Inches(4), Inches(2))
+            g.text_frame.text = "Guide: Name"
+        else:
+            t = s.shapes.add_textbox(Inches(0.5), Inches(1.2), Inches(12), Inches(0.8))
+            t.text_frame.text = "Slide heading"
+            b = s.shapes.add_textbox(Inches(0.5), Inches(2.1), Inches(12), Inches(4.6))
+            b.text_frame.text = "Content goes here"
+    out = io.BytesIO()
+    prs.save(out)
+    return out.getvalue()
+
+
+def ids(info, slide, text):
+    return next(s["shape_id"] for s in info["slides"][slide]["shapes"] if s["text"].startswith(text))
+
+
+def test_describe_and_build_deck():
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    data = college_template()
+    info = pptgen.describe_template(data)
+    assert info["slide_count"] == 2
+    kinds = {s["kind"] for s in info["slides"][0]["shapes"]}
+    assert "picture" in kinds and "text box" in kinds
+
+    plan = {
+        "title_slide": {"source_slide": 0, "remove_shape_ids": [],
+                        "fills": [{"shape_id": ids(info, 0, "PROJECT TITLE"), "text": "Smart Library System"},
+                                  {"shape_id": ids(info, 0, "Team members"), "text": "Team members:\nAsha (21CS001)\nRavi (21CS002)"},
+                                  {"shape_id": ids(info, 0, "Guide"), "text": "Guide: Dr. K. Mala"}],
+                        "title": "Smart Library System", "subtitle_lines": []},
+        "content_layout": {"source_slide": 1, "title_shape_id": ids(info, 1, "Slide heading"),
+                           "body_shape_id": ids(info, 1, "Content goes here"), "remove_shape_ids": []},
+        "slides": [
+            {"title": "Abstract", "kind": "bullets", "bullets": [{"text": "Libraries need faster lending.", "level": 0},
+                                                                 {"text": "Fines are computed by hand.", "level": 1}],
+             "columns": [], "rows": [], "nodes": [], "notes": "Explain the problem."},
+            {"title": "Literature Survey", "kind": "table", "bullets": [], "columns": ["Author", "Title", "Limitation"],
+             "rows": [["Smith 2019", "RFID libraries", "Costly tags"]], "nodes": [], "notes": ""},
+            {"title": "Architecture", "kind": "diagram", "bullets": [], "columns": [], "rows": [],
+             "nodes": ["Browser", "React UI", "FastAPI", "MongoDB"], "notes": ""},
+            {"title": "Thank You", "kind": "bullets", "bullets": [], "columns": [], "rows": [], "nodes": [], "notes": ""},
+        ],
+    }
+    out = pptgen.build_deck(data, plan)
+    prs = Presentation(io.BytesIO(out))
+    slides = list(prs.slides)
+    assert len(slides) == 5, len(slides)  # title + 4, the two sample slides removed
+    for s in slides:  # letterhead copied onto every slide
+        assert any(sh.shape_type == MSO_SHAPE_TYPE.PICTURE for sh in s.shapes)
+        assert any(sh.has_text_frame and sh.text_frame.text == "ABC COLLEGE OF ENGINEERING" for sh in s.shapes)
+    texts = lambda s: " | ".join(sh.text_frame.text for sh in s.shapes if sh.has_text_frame)  # noqa: E731
+    assert "Smart Library System" in texts(slides[0]) and "Ravi (21CS002)" in texts(slides[0])
+    assert "PROJECT TITLE" not in texts(slides[0])
+    assert "Abstract" in texts(slides[1]) and "Fines are computed by hand." in texts(slides[1])
+    assert "Content goes here" not in texts(slides[1])
+    assert slides[1].notes_slide.notes_text_frame.text == "Explain the problem."
+    assert any(sh.has_table for sh in slides[2].shapes)
+    assert sum(1 for sh in slides[3].shapes if sh.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE) == 4
+    assert "Content goes here" not in texts(slides[4])
+    # images must survive a save/re-open round trip
+    pic = next(sh for sh in slides[4].shapes if sh.shape_type == MSO_SHAPE_TYPE.PICTURE)
+    assert pic.image.blob.startswith(b"\x89PNG")
+
+
+def test_build_deck_without_template_or_fields():
+    from pptx import Presentation
+
+    plan = {"title_slide": {"source_slide": -1, "fills": [], "remove_shape_ids": [], "title": "Crop Yield Prediction",
+                            "subtitle_lines": ["Zeroth Review", "Asha (21CS001)"]},
+            "content_layout": {"source_slide": -1, "title_shape_id": -1, "body_shape_id": -1, "remove_shape_ids": []},
+            "slides": [{"title": "Objectives", "kind": "bullets", "bullets": [{"text": "Predict yield", "level": 0}],
+                        "columns": [], "rows": [], "nodes": [], "notes": ""}]}
+    prs = Presentation(io.BytesIO(pptgen.build_deck(None, plan)))
+    assert len(prs.slides) == 2
+    all_text = " ".join(sh.text_frame.text for s in prs.slides for sh in s.shapes if sh.has_text_frame)
+    assert "Crop Yield Prediction" in all_text and "Predict yield" in all_text
+
+    # a one-slide letterhead with no usable fields: text boxes are added in the free area
+    data = college_template()
+    info = pptgen.describe_template(data)
+    plan["title_slide"]["source_slide"] = 1
+    plan["title_slide"]["remove_shape_ids"] = [ids(info, 1, "Slide heading"), ids(info, 1, "Content goes here")]
+    plan["content_layout"] = {"source_slide": 1, "title_shape_id": -1, "body_shape_id": -1,
+                              "remove_shape_ids": plan["title_slide"]["remove_shape_ids"]}
+    prs = Presentation(io.BytesIO(pptgen.build_deck(data, plan)))
+    first = " ".join(sh.text_frame.text for sh in prs.slides[0].shapes if sh.has_text_frame)
+    assert "Crop Yield Prediction" in first and "Slide heading" not in first
+
+
+def test_fit_size_shrinks_long_text():
+    short = pptgen.fit_size([(0, "Short")], 9144000, 3000000)
+    long = pptgen.fit_size([(0, "word " * 60)] * 6, 9144000, 3000000)
+    assert short == 24 and long < short
+
+
+def docx_template() -> bytes:
+    from docx import Document
+
+    doc = Document()
+    doc.sections[0].header.paragraphs[0].text = "ABC COLLEGE OF ENGINEERING - Letterhead"
+    doc.add_paragraph("PROJECT TITLE")
+    doc.add_paragraph("Submitted by NAME (ROLL)")
+    doc.add_paragraph("Sample chapter text to be replaced")
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+def test_build_report_in_template():
+    from docx import Document
+
+    data = docx_template()
+    info = reportgen.describe_docx(data)
+    assert info["header_text"] and info["blocks"][0]["text"] == "PROJECT TITLE"
+    plan = {"keep_blocks": 2, "fills": [{"index": 0, "text": "SMART LIBRARY SYSTEM"},
+                                        {"index": 1, "text": "Submitted by Asha (21CS001)"}],
+            "blocks": [{"type": "heading1", "text": "Abstract", "columns": [], "rows": []},
+                       {"type": "paragraph", "text": "This project automates lending.", "columns": [], "rows": []},
+                       {"type": "bullet", "text": "Fine calculation", "columns": [], "rows": []},
+                       {"type": "table", "text": "Table 2.1 Survey", "columns": ["Author", "Year"], "rows": [["Smith", "2019"]]}]}
+    doc = Document(io.BytesIO(reportgen.build_report(data, plan, {})))
+    text = "\n".join(p.text for p in doc.paragraphs)
+    assert "SMART LIBRARY SYSTEM" in text and "Asha (21CS001)" in text and "This project automates lending." in text
+    assert "Sample chapter text" not in text and "PROJECT TITLE" not in text
+    assert doc.sections[0].header.paragraphs[0].text.startswith("ABC COLLEGE")
+    assert len(doc.tables) == 1
+
+
+def test_build_report_without_template():
+    from docx import Document
+
+    plan = {"keep_blocks": 0, "fills": [], "blocks": [{"type": "heading1", "text": "1. Introduction", "columns": [], "rows": []}]}
+    cover = {"title": "Crop Yield", "review": "First Review Report", "members": ["Asha (21CS001)"], "guide": "Dr. Mala",
+             "college": "ABC College", "department": "CSE", "year": "2026"}
+    doc = Document(io.BytesIO(reportgen.build_report(None, plan, cover)))
+    text = "\n".join(p.text for p in doc.paragraphs)
+    assert "CROP YIELD" in text and "Dr. Mala" in text and "1. Introduction" in text
+
+
+def test_sessions_and_passwords():
+    import asyncio
+
+    from app import auth
+
+    auth._secret = b"test-secret"
+    token = auth.sign({"role": "student", "sub": "t1", "exp": 4102444800})
+    assert auth.verify(token)["sub"] == "t1"
+    assert auth.verify(token[:-2] + "xx") is None
+    assert auth.verify(auth.sign({"role": "student", "sub": "t1", "exp": 1})) is None
+    h = auth.hash_password("correct horse")
+    assert auth.check_password("correct horse", h) and not auth.check_password("wrong", h)
+    asyncio.run(asyncio.sleep(0))
+
+
+def test_feature_delta_and_instructions():
+    team = {"title": "Library", "description": "A library system for colleges",
+            "reviews": {k: empty_review() for k in STAGE_KEYS},
+            "features": [{"id": "c0", "text": "Login", "own": False, "removed": False},
+                         {"id": "c1", "text": "Fines", "own": False, "removed": True},
+                         {"id": "u1", "text": "QR issue", "own": True, "removed": False}]}
+    added, removed = feature_delta(team, "second")
+    assert added == ["Login", "QR issue"] and removed == ["Fines"]
+    text = default_instruction(team, "second", is_new_build=False, copied=True)
+    assert "QR issue (added by the team)" in text and "Fines" in text and '"Library"' in text
+    team["reviews"]["second"]["features_snapshot"] = ["Login", "QR issue"]
+    team["features"].append({"id": "u2", "text": "Email alerts", "own": True, "removed": False})
+    added, removed = feature_delta(team, "third")
+    assert added == ["Email alerts"] and removed == []
+    assert "Email alerts" in default_instruction(team, "third", is_new_build=False, copied=True)
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

@@ -13,13 +13,16 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pymongo import ReturnDocument
 
 from .agent.runner import RUN_MODES, manager
 from .agent.workspace import WorkspaceError, normalize_path
+from .auth import load_secret, session
 from .config import EFFORTS, get_settings
 from .db import close_db, get_db, init_db
+from .portal import routes_counsellor, routes_student
+from .portal.service import on_builder_run_finished, recover_jobs
 from .schemas import AttachmentCreate, FileWrite, ProjectCreate, ProjectUpdate, RunCreate
 from .services.zipper import build_zip, read_zip, slugify
 
@@ -43,20 +46,39 @@ _VERSION_FILES_CACHE_MAX = 24
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await load_secret()
     await manager.recover_after_restart()
+    await recover_jobs()
+    manager.finish_hooks.append(on_builder_run_finished)
     yield
     for run_id in list(manager.tasks):
         await manager.cancel(run_id)
     await close_db()
 
 
-app = FastAPI(title="AI Project Builder", lifespan=lifespan)
+app = FastAPI(title="AI Project Builder and Student Review Portal", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",")],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# The project builder's own endpoints are for counsellors only.
+COUNSELLOR_ONLY = ("/api/projects", "/api/runs", "/api/attachments", "/api/config")
+
+
+@app.middleware("http")
+async def counsellor_gate(request: Request, call_next):
+    path = request.url.path
+    if path.startswith(COUNSELLOR_ONLY) and request.method != "OPTIONS" and not session(request, "counsellor"):
+        return JSONResponse({"detail": "Sign in as a counsellor."}, status_code=401)
+    return await call_next(request)
+
+
+app.include_router(routes_student.router)
+app.include_router(routes_counsellor.router)
+app.include_router(routes_counsellor.auth_router)
 
 
 def serialize(doc: dict | None) -> dict | None:
