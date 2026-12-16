@@ -220,6 +220,93 @@ def test_feature_delta_and_instructions():
     assert "Email alerts" in default_instruction(team, "third", is_new_build=False, copied=True)
 
 
+def test_previews_of_review_files():
+    from app.portal import preview
+    from app.services.zipper import build_zip
+
+    plan = {"title_slide": {"source_slide": -1, "fills": [], "remove_shape_ids": [], "title": "Crop Yield Prediction",
+                            "subtitle_lines": ["Zeroth Review"]},
+            "content_layout": {"source_slide": -1, "title_shape_id": -1, "body_shape_id": -1, "remove_shape_ids": []},
+            "slides": [{"title": "Objectives", "kind": "bullets", "bullets": [{"text": "Predict yield", "level": 0}],
+                        "columns": [], "rows": [], "nodes": [], "notes": "Say this slowly"},
+                       {"title": "Survey", "kind": "table", "bullets": [], "columns": ["Author", "Method"],
+                        "rows": [["Rao 2021", "CNN"]], "nodes": [], "notes": ""}]}
+    deck = preview.preview("deck.pptx", pptgen.build_deck(None, plan))
+    assert deck["kind"] == "ppt" and deck["slide_count"] == 3
+    assert [s["title"] for s in deck["slides"]][1:] == ["Objectives", "Survey"]
+    assert "Predict yield" in deck["slides"][1]["lines"] and deck["slides"][1]["notes"] == "Say this slowly"
+    assert deck["slides"][2]["tables"][0][1] == ["Rao 2021", "CNN"]
+
+    rplan = {"keep_blocks": 0, "fills": [], "blocks": [
+        {"type": "heading1", "text": "1. Introduction", "columns": [], "rows": []},
+        {"type": "paragraph", "text": "Farmers need yield estimates.", "columns": [], "rows": []}]}
+    cover = {"title": "Crop Yield", "review": "First Review Report", "members": ["Asha (21CS001)"], "guide": "Dr. Mala",
+             "college": "ABC College", "department": "CSE", "year": "2026"}
+    rep = preview.preview("r.docx", reportgen.build_report(None, rplan, cover))
+    heads = [b["text"] for b in rep["blocks"] if b["type"] == "heading"]
+    assert rep["kind"] == "report" and "1. Introduction" in heads and rep["words"] > 5
+
+    z = preview.preview("p.zip", build_zip({"README.md": "# Crop app\nRun docker compose up", "app/main.py": "x = 1\n"}, "crop"))
+    assert z["kind"] == "zip" and z["file_count"] == 2 and {f["path"] for f in z["files"]} == {"README.md", "app/main.py"}
+    assert z["readme"].startswith("# Crop app")
+    assert preview.preview("paper.pdf", b"%PDF")["kind"] == "none"
+
+
+def _request(headers: dict):
+    from starlette.requests import Request
+
+    return Request({"type": "http", "method": "GET", "path": "/", "query_string": b"",
+                    "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]})
+
+
+def test_crm_identity_downloads_and_sso():
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from app import auth
+    from app.config import get_settings
+
+    s = get_settings()
+    old = (s.crm_integration_secret, s.counsellor_password_login, s.counsellor_downloads, s.crm_api_url)
+    try:
+        s.crm_integration_secret, s.counsellor_password_login, s.counsellor_downloads = "shared-secret", "auto", False
+        s.crm_api_url = ""
+        assert s.crm_enabled() and not s.password_login_enabled() and not s.student_gate_enabled()
+        s.crm_api_url = "http://crm:4000"
+        assert s.student_gate_enabled()
+
+        # the CRM acting for a counsellor: no downloads; for an admin: downloads
+        who = auth.integration_identity(_request({"X-Integration-Key": "shared-secret", "X-Crm-User": "priya",
+                                                  "X-Crm-Name": "Priya%20S", "X-Crm-Role": "user"}))
+        assert who["sub"] == "crm:priya" and who["name"] == "Priya S" and not auth.can_download(who)
+        admin = auth.integration_identity(_request({"X-Integration-Key": "shared-secret", "X-Crm-Role": "admin"}))
+        assert auth.can_download(admin)
+        assert auth.integration_identity(_request({"X-Integration-Key": "wrong", "X-Crm-Role": "admin"})) is None
+        assert auth.integration_identity(_request({})) is None
+        # password-login counsellors are restricted too, unless COUNSELLOR_DOWNLOADS=true
+        assert not auth.can_download({"role": "counsellor", "sub": "old"})
+        s.counsellor_downloads = True
+        assert auth.can_download({"role": "counsellor", "sub": "old"})
+
+        # an SSO token as the CRM (Node) mints it
+        def node_token(payload, secret="shared-secret"):
+            body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+            mac = base64.urlsafe_b64encode(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest()).decode().rstrip("=")
+            return f"{body}.{mac}"
+
+        good = {"u": "admin1", "n": "Admin", "r": "admin", "nonce": "n1", "exp": int(time.time()) + 60}
+        assert auth.verify_crm_token(node_token(good))["u"] == "admin1"
+        assert auth.verify_crm_token(node_token(good, "other")) is None
+        assert auth.verify_crm_token(node_token({**good, "exp": 1})) is None
+        assert auth.verify_crm_token(node_token({**good, "nonce": ""})) is None
+    finally:
+        s.crm_integration_secret, s.counsellor_password_login, s.counsellor_downloads, s.crm_api_url = old
+    assert s.password_login_enabled() == (not s.crm_enabled())
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

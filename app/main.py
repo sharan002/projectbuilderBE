@@ -18,15 +18,16 @@ from pymongo import ReturnDocument
 
 from .agent.runner import RUN_MODES, manager
 from .agent.workspace import WorkspaceError, normalize_path
-from .auth import load_secret, session
+from .auth import can_download, counsellor_identity, load_secret
 from .config import EFFORTS, get_settings
 from .db import close_db, get_db, init_db
-from .portal import routes_counsellor, routes_student
+from .portal import routes_counsellor, routes_integration, routes_student
 from .portal.service import on_builder_run_finished, recover_jobs
 from .schemas import AttachmentCreate, FileWrite, ProjectCreate, ProjectUpdate, RunCreate
 from .services.zipper import build_zip, read_zip, slugify
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("main")
 
 
 def now() -> datetime:
@@ -50,6 +51,12 @@ async def lifespan(app: FastAPI):
     await manager.recover_after_restart()
     await recover_jobs()
     manager.finish_hooks.append(on_builder_run_finished)
+    s = get_settings()
+    if s.crm_enabled():
+        log.info("CRM integration on (student gate: %s, counsellor password sign-in: %s).",
+                 "on" if s.student_gate_enabled() else "off", "on" if s.password_login_enabled() else "off")
+        if s.crm_gate_students and not s.crm_api_url.strip():
+            log.warning("CRM_API_URL is empty, so students are NOT checked against the CRM's Final Year Project stage.")
     yield
     for run_id in list(manager.tasks):
         await manager.cancel(run_id)
@@ -71,7 +78,7 @@ COUNSELLOR_ONLY = ("/api/projects", "/api/runs", "/api/attachments", "/api/confi
 @app.middleware("http")
 async def counsellor_gate(request: Request, call_next):
     path = request.url.path
-    if path.startswith(COUNSELLOR_ONLY) and request.method != "OPTIONS" and not session(request, "counsellor"):
+    if path.startswith(COUNSELLOR_ONLY) and request.method != "OPTIONS" and not counsellor_identity(request):
         return JSONResponse({"detail": "Sign in as a counsellor."}, status_code=401)
     return await call_next(request)
 
@@ -79,6 +86,13 @@ async def counsellor_gate(request: Request, call_next):
 app.include_router(routes_student.router)
 app.include_router(routes_counsellor.router)
 app.include_router(routes_counsellor.auth_router)
+app.include_router(routes_integration.router)
+
+
+def require_download(request: Request) -> None:
+    """Project ZIPs are for CRM admins only (or all counsellors with COUNSELLOR_DOWNLOADS=true)."""
+    if not can_download(counsellor_identity(request)):
+        raise HTTPException(403, "Counsellors can't download projects. Ask an admin if you need the files.")
 
 
 def serialize(doc: dict | None) -> dict | None:
@@ -388,7 +402,8 @@ async def run_events(run_id: str, request: Request, after: int = 0):
 
 
 @app.get("/api/projects/{project_id}/download")
-async def download_latest(project_id: str):
+async def download_latest(project_id: str, request: Request):
+    require_download(request)
     project = await get_project_or_404(project_id)
     files = await current_files(project_id)
     if not files:
@@ -408,7 +423,8 @@ async def list_versions(project_id: str):
 
 
 @app.get("/api/projects/{project_id}/versions/{version}/download")
-async def download_version(project_id: str, version: int):
+async def download_version(project_id: str, version: int, request: Request):
+    require_download(request)
     project = await get_project_or_404(project_id)
     v = await get_db().versions.find_one({"project_id": project_id, "version": version})
     if not v or not v.get("zip"):

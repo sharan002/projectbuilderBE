@@ -106,7 +106,41 @@ class Settings(BaseSettings):
     portal_model: str = ""
     portal_effort: str = "medium"
 
+    # Counsellors (signed in here or through the CRM) can't download team files or project ZIPs;
+    # they check them with Preview. CRM admins can always download. Set true to allow counsellors.
+    counsellor_downloads: bool = False
+
+    # ---------------------------------------------------------------- CRM integration
+
+    # Shared secret with the CRM backend (FYP_INTEGRATION_SECRET there). When set, the CRM works
+    # the review flow for its users (header X-Integration-Key) and CRM admins open the builder
+    # with single sign-on.
+    crm_integration_secret: str = ""
+    # CRM backend URL reachable from this server, e.g. http://crm-backend:4000. Used to check that a
+    # student's lead is in the "Final Year Project" stage before they register or sign in.
+    crm_api_url: str = ""
+    # CRM address shown on the counsellor sign-in page ("Sign in through the CRM").
+    crm_app_url: str = ""
+    # Only students whose CRM lead is in the Final Year Project stage can register and sign in.
+    crm_gate_students: bool = True
+    # Username/password sign-in for counsellors: auto = off while the CRM integration is on.
+    counsellor_password_login: str = "auto"
+
     # ---------------------------------------------------------------- derived helpers
+
+    def crm_enabled(self) -> bool:
+        return bool(self.crm_integration_secret.strip())
+
+    def password_login_enabled(self) -> bool:
+        value = self.counsellor_password_login.strip().lower()
+        if value in ("true", "1", "yes", "on"):
+            return True
+        if value in ("false", "0", "no", "off"):
+            return False
+        return not self.crm_enabled()
+
+    def student_gate_enabled(self) -> bool:
+        return self.crm_enabled() and self.crm_gate_students and bool(self.crm_api_url.strip())
 
     def content_model(self) -> str:
         return self.portal_model or self.claude_model

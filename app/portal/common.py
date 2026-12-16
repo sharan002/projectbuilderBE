@@ -164,7 +164,7 @@ def counsellor_view(team: dict) -> dict:
             "features_snapshot": r.get("features_snapshot"),
         })
     out.update({"catalog_id": team.get("catalog_id"), "builder_project_id": team.get("builder_project_id"),
-                "updated_at": _iso(team.get("updated_at"))})
+                "crm_lead_id": team.get("crm_lead_id"), "updated_at": _iso(team.get("updated_at"))})
     return out
 
 
@@ -179,7 +179,7 @@ def team_summary(team: dict) -> dict:
         "id": team["_id"], "title": team.get("title", ""), "domain": team.get("domain", ""),
         "lead": lead.get("name", ""), "members": len(team.get("members", [])), "phone": team["phone"],
         "college": team.get("college", ""), "confirmed": team.get("confirmed", False), "own": team.get("own", False),
-        "builder_project_id": team.get("builder_project_id"), "reviews": reviews,
+        "builder_project_id": team.get("builder_project_id"), "crm_lead_id": team.get("crm_lead_id"), "reviews": reviews,
         "waiting": [k for k in STAGE_KEYS if team["reviews"][k]["status"] == "submitted"],
         "created_at": _iso(team.get("created_at")), "updated_at": _iso(team.get("updated_at")),
     }

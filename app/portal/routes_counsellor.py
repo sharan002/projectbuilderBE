@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
 
-from ..auth import check_password, clear_session, hash_password, require_counsellor, session, set_session
+from ..auth import (can_download, check_password, clear_session, counsellor_identity, hash_password,
+                    require_counsellor, set_session, verify_crm_token)
+from ..config import get_settings
 from ..db import get_db
 from ..storage import get_storage
+from . import preview as previews
 from .common import counsellor_view, read_upload, team_summary
 from .service import (attach_project_zip, default_instruction, ensure_builder_project, get_team, job_running, now,
                       save_output, set_review, start_job, start_project_run)
@@ -32,34 +38,68 @@ class NewCounsellor(Credentials):
     name: str = Field(min_length=2, max_length=120)
 
 
+NO_DOWNLOADS = "Counsellors can't download team files. Use Preview to check them."
+
+
+def _require_password_login() -> None:
+    if not get_settings().password_login_enabled():
+        raise HTTPException(403, "Counsellors sign in through the CRM.")
+
+
 @auth_router.get("/me")
 async def me(request: Request):
-    payload = session(request, "counsellor")
-    needs_setup = not await get_db().counsellors.count_documents({}, limit=1)
+    s = get_settings()
+    payload = counsellor_identity(request)
+    password_login = s.password_login_enabled()
+    needs_setup = password_login and not await get_db().counsellors.count_documents({}, limit=1)
+    base = {"password_login": password_login, "crm_url": s.crm_app_url.strip()}
     if not payload:
-        return {"signed_in": False, "needs_setup": needs_setup}
-    return {"signed_in": True, "needs_setup": False, "username": payload["sub"], "name": payload.get("name", "")}
+        return {**base, "signed_in": False, "needs_setup": needs_setup}
+    return {**base, "signed_in": True, "needs_setup": False, "username": payload["sub"], "name": payload.get("name", ""),
+            "via": payload.get("via", "password"), "can_download": can_download(payload)}
+
+
+@auth_router.get("/sso")
+async def sso(token: str, next: str = "/counsellor/teams"):
+    """Single sign-on from the CRM: a CRM admin opens the builder without a separate account."""
+    payload = verify_crm_token(token)
+    if not payload or payload.get("r") != "admin":
+        raise HTTPException(401, "This sign-in link is invalid or has expired. Open the builder from the CRM again.")
+    try:
+        await get_db().sso_nonces.insert_one({"_id": str(payload["nonce"])[:80], "at": now()})
+    except DuplicateKeyError:
+        raise HTTPException(401, "This sign-in link was already used. Open the builder from the CRM again.")
+    user = str(payload.get("u") or "admin")[:80]
+    target = next if next.startswith("/counsellor") and "//" not in next else "/counsellor/teams"
+    response = RedirectResponse(target, status_code=303)
+    set_session(response, "counsellor", f"crm:{user}", str(payload.get("n") or user)[:120],
+                extra={"via": "crm", "crm_role": "admin", "dl": True, "sso_at": int(time.time())})
+    return response
 
 
 @auth_router.post("/setup")
 async def setup(body: NewCounsellor, response: Response):
     """Create the first counsellor account. Only allowed while there is none."""
+    _require_password_login()
     db = get_db()
     if await db.counsellors.count_documents({}, limit=1):
         raise HTTPException(409, "A counsellor account already exists. Sign in instead.")
     await db.counsellors.insert_one({"_id": body.username.lower(), "name": body.name.strip(),
                                      "password_hash": hash_password(body.password), "created_at": now()})
-    set_session(response, "counsellor", body.username.lower(), body.name.strip())
-    return {"signed_in": True, "username": body.username.lower(), "name": body.name.strip()}
+    set_session(response, "counsellor", body.username.lower(), body.name.strip(), extra={"via": "password"})
+    return {"signed_in": True, "username": body.username.lower(), "name": body.name.strip(),
+            "can_download": get_settings().counsellor_downloads}
 
 
 @auth_router.post("/login")
 async def login(body: Credentials, response: Response):
+    _require_password_login()
     user = await get_db().counsellors.find_one({"_id": body.username.lower()})
     if not user or not check_password(body.password, user["password_hash"]):
         raise HTTPException(401, "Wrong username or password.")
-    set_session(response, "counsellor", user["_id"], user.get("name", ""))
-    return {"signed_in": True, "username": user["_id"], "name": user.get("name", "")}
+    set_session(response, "counsellor", user["_id"], user.get("name", ""), extra={"via": "password"})
+    return {"signed_in": True, "username": user["_id"], "name": user.get("name", ""),
+            "can_download": get_settings().counsellor_downloads}
 
 
 @auth_router.post("/logout")
@@ -124,7 +164,7 @@ async def list_catalog(_: dict = Depends(require_counsellor)):
     ids = [e["base_project_id"] for e in entries if e.get("base_project_id")]
     projects = {p["_id"]: p async for p in db.projects.find({"_id": {"$in": ids}}, {"title": 1, "current_version": 1})}
     teams = {}
-    async for row in db.teams.aggregate([{"$group": {"_id": "$catalog_id", "n": {"$sum": 1}}}]):
+    async for row in await db.teams.aggregate([{"$group": {"_id": "$catalog_id", "n": {"$sum": 1}}}]):
         teams[row["_id"]] = row["n"]
     return [_entry(e, projects, teams) for e in entries]
 
@@ -424,8 +464,26 @@ async def reopen(team_id: str, key: str, _: dict = Depends(require_counsellor)):
     return await _team_detail(team_id)
 
 
+@router.get("/counsellor/teams/{team_id}/reviews/{key}/preview/{slot}")
+async def preview_file(team_id: str, key: str, slot: str, _: dict = Depends(require_counsellor)):
+    """The contents of a review file as text (slides, report outline, project file list)."""
+    _stage(key)
+    review = (await get_team(team_id))["reviews"][key]
+    ref = review.get(slot) if slot in ("template", "report_template") else (review.get("outputs") or {}).get(slot)
+    if not ref:
+        raise HTTPException(404, "File not found")
+    data = await get_storage().get(ref["key"])
+    try:
+        out = await asyncio.to_thread(previews.preview, ref.get("name", ""), data)
+    except Exception as e:  # noqa: BLE001 - a damaged file should not be a server error
+        raise HTTPException(422, f"This file could not be read for a preview ({type(e).__name__}).")
+    return {"name": ref.get("name"), "size": ref.get("size"), "at": ref.get("at"), "by": ref.get("by"), **out}
+
+
 @router.get("/counsellor/teams/{team_id}/files/{key}/{slot}")
-async def download(team_id: str, key: str, slot: str, _: dict = Depends(require_counsellor)):
+async def download(team_id: str, key: str, slot: str, me_: dict = Depends(require_counsellor)):
+    if not can_download(me_):
+        raise HTTPException(403, NO_DOWNLOADS)
     _stage(key)
     review = (await get_team(team_id))["reviews"][key]
     ref = review.get(slot) if slot in ("template", "report_template") else (review.get("outputs") or {}).get(slot)
@@ -435,7 +493,9 @@ async def download(team_id: str, key: str, slot: str, _: dict = Depends(require_
 
 
 @router.get("/counsellor/teams/{team_id}/papers/{paper_id}")
-async def download_paper(team_id: str, paper_id: str, _: dict = Depends(require_counsellor)):
+async def download_paper(team_id: str, paper_id: str, me_: dict = Depends(require_counsellor)):
+    if not can_download(me_):
+        raise HTTPException(403, NO_DOWNLOADS)
     team = await get_team(team_id)
     paper = next((p for p in team.get("papers") or [] if p["id"] == paper_id), None)
     if not paper:

@@ -9,6 +9,7 @@ from pymongo.errors import DuplicateKeyError
 
 from ..auth import clear_session, require_student, set_session
 from ..config import get_settings
+from ..crm import require_fyp_lead
 from ..db import get_db
 from ..storage import file_ref, get_storage
 from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate, features_editable,
@@ -50,8 +51,8 @@ async def public_catalog():
 # ---------------------------------------------------------------- registration and sign-in
 
 
-@router.post("/student/register", status_code=201)
-async def register(body: Registration, response: Response):
+async def create_team(body: Registration, extra: dict | None = None) -> dict:
+    """Insert a new team from a registration (by the team itself, or by a counsellor in the CRM)."""
     db = get_db()
     if body.catalog_id:
         entry = await db.catalog.find_one({"_id": body.catalog_id, "published": True})
@@ -82,6 +83,7 @@ async def register(body: Registration, response: Response):
         "papers": [],
         "builder_project_id": None,
         "reviews": {k: empty_review() for k in STAGE_KEYS},
+        **(extra or {}),
         "created_at": now(),
         "updated_at": now(),
     }
@@ -89,15 +91,32 @@ async def register(body: Registration, response: Response):
         await db.teams.insert_one(team)
     except DuplicateKeyError:
         raise HTTPException(409, "This phone number is already registered. Please sign in.")
+    return team
+
+
+def crm_fields(lead: dict | None) -> dict:
+    """Team fields that link it to its CRM lead."""
+    if not lead:
+        return {}
+    return {"crm_lead_id": str(lead.get("id") or "") or None, "crm_counsellor": lead.get("counsellor") or None}
+
+
+@router.post("/student/register", status_code=201)
+async def register(body: Registration, response: Response):
+    lead = await require_fyp_lead(body.phone)
+    team = await create_team(body, crm_fields(lead))
     set_session(response, "student", team["_id"], team["members"][0]["name"])
     return student_view(await get_team(team["_id"]))
 
 
 @router.post("/student/login")
 async def login(body: Login, response: Response):
-    team = await get_db().teams.find_one({"phone": body.phone}, {"members": 1})
+    team = await get_db().teams.find_one({"phone": body.phone}, {"members": 1, "crm_lead_id": 1})
     if not team:
         raise HTTPException(404, "We couldn't find a team registered with this number.")
+    lead = await require_fyp_lead(body.phone)
+    if lead and str(lead.get("id") or "") and team.get("crm_lead_id") != str(lead["id"]):
+        await get_db().teams.update_one({"_id": team["_id"]}, {"$set": crm_fields(lead)})
     set_session(response, "student", team["_id"], (team.get("members") or [{}])[0].get("name", ""))
     return student_view(await get_team(team["_id"]))
 

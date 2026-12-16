@@ -26,6 +26,9 @@ async def init_db() -> None:
     await db.teams.create_index([("phone", ASCENDING)], unique=True)
     await db.teams.create_index([("updated_at", DESCENDING)])
     await db.catalog.create_index([("domain", ASCENDING), ("title", ASCENDING)])
+    # CRM integration: one team per CRM lead; single sign-on tokens are single-use.
+    await db.teams.create_index([("crm_lead_id", ASCENDING)], sparse=True)
+    await db.sso_nonces.create_index([("at", ASCENDING)], expireAfterSeconds=3600)
 
 
 async def close_db() -> None:
