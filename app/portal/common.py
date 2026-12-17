@@ -24,9 +24,10 @@ class Member(BaseModel):
 
 
 class OwnProject(BaseModel):
-    domain: str = Field(min_length=2, max_length=120)
+    domain: str = Field(default="", max_length=120)  # optional: the team's own project may have none
     title: str = Field(min_length=3, max_length=200)
     description: str = Field(min_length=10, max_length=6000)
+    tech_stack: str = Field(default="", max_length=300)
 
 
 class Registration(BaseModel):
@@ -36,6 +37,7 @@ class Registration(BaseModel):
     phone: str = Field(pattern=PHONE)
     email: str = Field(default="", max_length=200)
     college: str = Field(min_length=2, max_length=200)
+    degree: str = Field(default="", max_length=80)
     department: str = Field(default="", max_length=200)
     guide: str = Field(default="", max_length=200)
     base_papers: int = Field(default=0, ge=0, le=20)
@@ -131,6 +133,7 @@ def student_view(team: dict) -> dict:
         "email": team.get("email", ""),
         "members": team.get("members", []),
         "college": team.get("college", ""),
+        "degree": team.get("degree", ""),
         "department": team.get("department", ""),
         "guide": team.get("guide", ""),
         "base_papers": team.get("base_papers", 0),

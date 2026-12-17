@@ -116,11 +116,12 @@ def project_brief(team: dict, stage_key: str, project_notes: str = "") -> str:
     lines = [
         f"Review: {st['label']}",
         f"Project title: {team.get('title', '')}",
-        f"Domain: {team.get('domain', '')}",
+        f"Domain: {team.get('domain') or 'not given'}",
         f"Technology: {team.get('tech_stack') or 'not fixed yet - suggest a suitable stack'}",
         f"Description: {team.get('description', '')}",
         f"Team members (name and roll number): {', '.join(members)}",
         f"Guide: {team.get('guide') or 'not given'}",
+        f"Degree: {team.get('degree') or 'not given'}",
         f"Department: {team.get('department') or 'not given'}",
         f"College: {team.get('college') or 'not given'}",
         f"Academic year: {year}; today's date: {today.strftime('%d %B %Y')}",
@@ -132,7 +133,7 @@ def project_brief(team: dict, stage_key: str, project_notes: str = "") -> str:
     return "\n".join(lines)
 
 
-async def _structured(system: str, content: list, schema: dict, max_tokens: int) -> dict:
+async def _structured(system: str, content: list, schema: dict, max_tokens: int, effort: str | None = None) -> dict:
     from ..agent.runner import manager  # shares the Anthropic client
 
     s = get_settings()
@@ -143,7 +144,7 @@ async def _structured(system: str, content: list, schema: dict, max_tokens: int)
         "system": system,
         "messages": [{"role": "user", "content": content}],
         "thinking": {"type": "adaptive"},
-        "output_config": {"effort": s.portal_effort, "format": {"type": "json_schema", "schema": schema}},
+        "output_config": {"effort": effort or s.portal_effort, "format": {"type": "json_schema", "schema": schema}},
     }
     if s.claude_use_fallbacks and model in FALLBACK_MODELS:
         params["betas"] = ["server-side-fallback-2026-07-01"]

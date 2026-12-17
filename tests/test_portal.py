@@ -307,6 +307,62 @@ def test_crm_identity_downloads_and_sso():
     assert s.password_login_enabled() == (not s.crm_enabled())
 
 
+
+def test_suggestion_cleanup():
+    from app.portal import suggest
+
+    raw = {"ideas": [
+        {"title": "  Smart   Parking Finder ", "intro": "Finds free parking spots using camera feeds and a mobile app."},
+        {"title": "smart parking finder", "intro": "Duplicate title in another case, dropped."},
+        {"title": "Old Idea", "intro": "Shown before, so it is dropped from the list."},
+        {"title": "X", "intro": "Title too short."},
+        "not a dict",
+    ]}
+    ideas = suggest.clean_ideas(raw, ["Old idea"])
+    assert ideas == [{"title": "Smart Parking Finder", "intro": "Finds free parking spots using camera feeds and a mobile app.",
+                      "domain": "General"}]
+    assert len(suggest.clean_ideas({"ideas": [{"title": "t" * 500, "intro": "long enough intro"}]}, [])[0]["title"]) == 200
+    # the domain Claude gives is kept, unless the students typed one
+    one = {"ideas": [{"title": "Crop Disease Detector", "intro": "Detects leaf diseases from photos.", "domain": " IoT "}]}
+    assert suggest.clean_ideas(one, [])[0]["domain"] == "IoT"
+    assert suggest.clean_ideas(one, [], "Agriculture")[0]["domain"] == "Agriculture"
+
+    # project ideas need a domain, a department or a description; the prompt carries only what was given
+    from fastapi import HTTPException
+    for bad in ({}, {"domain": "x"}, {"description": "too short"}, {"degree": "B.E.", "interests": "apps"}):
+        try:
+            suggest.idea_brief(**bad)
+            raise AssertionError(f"accepted {bad}")
+        except HTTPException as e:
+            assert e.status_code == 422
+    brief = suggest.idea_brief(degree="B.E.", department="  Civil   Engineering ")
+    prompt = suggest.idea_prompt(brief, ["Old idea"])
+    assert "<department>Civil Engineering</department>" in prompt and "<degree>B.E.</degree>" in prompt
+    assert "<domain>" not in prompt and "- Old idea" in prompt
+    assert suggest.idea_brief(description="An app that reminds farmers when to water crops")["idea"]
+    assert suggest.idea_brief(domain="Healthcare")["domain"] == "Healthcare"
+    # 15 ideas per browser every 4 hours, shown 5 at a time
+    assert (suggest.IDEA_BATCH, suggest.IDEA_LIMIT, suggest.IDEA_WINDOW.total_seconds()) == (5, 15, 4 * 3600)
+    assert suggest.ASK_COUNT >= suggest.IDEA_BATCH
+
+    # an own project needs only a title and description; domain and tech stack are optional
+    from app.portal.common import OwnProject
+    own = OwnProject(title="Crop Water Planner", description="Plans irrigation from weather data.")
+    assert (own.domain, own.tech_stack) == ("", "")
+    assert OwnProject(title="abc", description="0123456789", tech_stack="FastAPI, React").tech_stack == "FastAPI, React"
+
+    feats = suggest.clean_features({"features": ["Export reports as PDF.", "User sign-in", "user  SIGN-in", "ok", "- Admin dashboard"]},
+                                   ["User sign-in"])
+    assert feats == ["Export reports as PDF", "Admin dashboard"]
+
+    a = {"domain": "IoT", "title": "T", "description": "D", "tech_stack": ""}
+    assert suggest.feature_key(a) == suggest.feature_key(dict(a))
+    assert suggest.feature_key(a) != suggest.feature_key({**a, "title": "Other"})
+
+    lim = suggest.RateLimiter(2, 60)
+    assert lim.allow("x") and lim.allow("x") and not lim.allow("x") and lim.allow("y")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

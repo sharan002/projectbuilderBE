@@ -29,6 +29,8 @@ async def init_db() -> None:
     # CRM integration: one team per CRM lead; single sign-on tokens are single-use.
     await db.teams.create_index([("crm_lead_id", ASCENDING)], sparse=True)
     await db.sso_nonces.create_index([("at", ASCENDING)], expireAfterSeconds=3600)
+    # AI project suggestions before sign-in: one allowance per browser, removed once its window ends.
+    await db.idea_quota.create_index([("reset_at", ASCENDING)], expireAfterSeconds=0)
 
 
 async def close_db() -> None:

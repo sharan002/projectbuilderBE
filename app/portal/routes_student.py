@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
 
 from ..auth import clear_session, require_student, set_session
@@ -16,6 +18,7 @@ from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpd
                      read_upload, review_rules, student_view)
 from .service import get_team, now, review_template, set_review
 from .stages import BY_KEY, STAGE_KEYS, empty_review
+from . import suggest
 
 router = APIRouter(prefix="/api")
 
@@ -48,6 +51,53 @@ async def public_catalog():
     return [{"domain": d, "projects": items} for d, items in domains.items()]
 
 
+class IdeasRequest(BaseModel):
+    """Any mix of these; at least a domain, a department or a description of the project they want."""
+    domain: str = Field(default="", max_length=120)
+    degree: str = Field(default="", max_length=80)
+    department: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=1500)
+    interests: str = Field(default="", max_length=300)
+    exclude: list[str] = Field(default_factory=list, max_length=60)
+
+
+_CLIENT_ID = re.compile(r"[A-Za-z0-9-]{16,64}")
+
+
+def _client_ip(request: Request) -> str:
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+
+
+def _quota_key(request: Request) -> str:
+    """Whose allowance of ideas a request counts against: the browser's own id (students in one college
+    share an IP address), or the IP address when the browser sends none."""
+    cid = request.headers.get("x-client-id") or ""
+    return f"c:{cid}" if _CLIENT_ID.fullmatch(cid) else f"ip:{_client_ip(request)}"
+
+
+@router.post("/catalog/ideas")
+async def project_ideas(body: IdeasRequest, request: Request):
+    """AI project ideas with a brief introduction, for the registration screens (public).
+
+    -> {ideas: [{title, intro, domain}], used, limit, reset_at}: at most suggest.IDEA_LIMIT ideas per browser
+    every suggest.IDEA_WINDOW, counted from its first suggestion."""
+    brief = suggest.idea_brief(body.domain, body.degree, body.department, body.description, body.interests)
+    return await suggest.project_ideas(brief, body.exclude, _client_ip(request), _quota_key(request))
+
+
+@router.get("/catalog/ideas/quota")
+async def project_ideas_quota(request: Request):
+    """How many suggestions this browser has seen: {used, limit, reset_at (null when no window is open)}."""
+    return await suggest.idea_quota(_quota_key(request))
+
+
+@router.get("/catalog/limits")
+async def registration_limits():
+    """Limits the registration screens check before sign-in (base papers are uploaded right after)."""
+    s = get_settings()
+    return {"max_papers": s.max_papers, "max_upload_mb": s.max_upload_mb}
+
+
 # ---------------------------------------------------------------- registration and sign-in
 
 
@@ -64,8 +114,8 @@ async def create_team(body: Registration, extra: dict | None = None) -> dict:
                                 for i, t in enumerate(entry.get("features", []))]}
     elif body.own:
         project = {"domain": body.own.domain.strip(), "title": body.own.title.strip(),
-                   "description": body.own.description.strip(), "tech_stack": "", "catalog_id": None,
-                   "own": True, "features": []}
+                   "description": body.own.description.strip(), "tech_stack": body.own.tech_stack.strip(),
+                   "catalog_id": None, "own": True, "features": []}
     else:
         raise HTTPException(400, "Choose a project or describe your own.")
     team = {
@@ -74,6 +124,7 @@ async def create_team(body: Registration, extra: dict | None = None) -> dict:
         "email": body.email.strip(),
         "members": [{"name": m.name.strip(), "roll": m.roll.strip().upper()} for m in body.members],
         "college": body.college.strip(),
+        "degree": body.degree.strip(),
         "department": body.department.strip(),
         "guide": body.guide.strip(),
         "base_papers": body.base_papers,
@@ -176,6 +227,21 @@ async def save_features(body: FeaturesUpdate, team: dict = Depends(current_team)
     return student_view(await get_team(team["_id"]))
 
 
+@router.get("/student/me/feature-suggestions")
+async def feature_suggestions(refresh: bool = False, team: dict = Depends(current_team)):
+    """AI feature ideas from the team's domain, title and description. Cached on the team until those change."""
+    key = suggest.feature_key(team)
+    cached = team.get("feature_suggestions") or {}
+    if not refresh and cached.get("key") == key and cached.get("items"):
+        return {"suggestions": cached["items"]}
+    if not suggest.allow_team_refresh(team["_id"]):
+        raise HTTPException(429, "You've refreshed the suggestions many times. Try again later.")
+    items = await suggest.feature_ideas(team)
+    await get_db().teams.update_one({"_id": team["_id"]}, {"$set": {
+        "feature_suggestions": {"key": key, "items": items, "at": now()}}})
+    return {"suggestions": items}
+
+
 # ---------------------------------------------------------------- base papers
 
 
@@ -198,6 +264,7 @@ async def delete_paper(paper_id: str, team: dict = Depends(current_team)):
     if not paper:
         raise HTTPException(404, "Paper not found")
     await get_db().teams.update_one({"_id": team["_id"]}, {"$pull": {"papers": {"id": paper_id}}})
+    await get_db().attachments.delete_many({"team_paper_id": paper_id, "scope": "project"})  # the builder's copy
     await get_storage().delete(paper["key"])
     return student_view(await get_team(team["_id"]))
 

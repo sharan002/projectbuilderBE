@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from bson import Binary
 from fastapi import HTTPException
 
+from ..config import get_settings
 from ..db import get_db
 from ..services.zipper import build_zip, slugify
 from ..storage import file_ref, get_storage
@@ -271,6 +272,35 @@ async def ensure_builder_project(team: dict) -> tuple[dict, bool]:
     return await db.projects.find_one({"_id": project["_id"]}), is_new
 
 
+async def copy_papers_to_project(team: dict, project_id: str) -> int:
+    """Give the code builder the team's base papers: each PDF not copied yet becomes a brief attachment of
+    the team's builder project, which a build reads. Stays within the builder's attachment limits.
+    Returns how many were copied."""
+    s, db, storage = get_settings(), get_db(), get_storage()
+    present = [a async for a in db.attachments.find({"project_id": project_id, "scope": "project"},
+                                                     {"team_paper_id": 1, "size": 1})]
+    done = {a.get("team_paper_id") for a in present}
+    count, total, copied = len(present), sum(a.get("size", 0) for a in present), 0
+    for paper in team.get("papers") or []:
+        if count >= s.max_attachments_per_run:
+            break
+        size = paper.get("size", 0)
+        if (paper["id"] in done or paper.get("content_type") != "application/pdf"
+                or size > s.max_attachment_mb * 1024 * 1024 or total + size > MAX_PAPER_BYTES_TO_CLAUDE):
+            continue
+        try:
+            data = await storage.get(paper["key"])
+        except Exception:  # noqa: BLE001 - a missing file must not stop the build
+            log.warning("base paper %s of team %s could not be read", paper["id"], team["_id"])
+            continue
+        await db.attachments.insert_one({
+            "_id": uuid.uuid4().hex, "project_id": project_id, "name": f"Base paper - {paper['name']}"[:200],
+            "media_type": "application/pdf", "size": len(data), "scope": "project", "run_id": None, "data": data,
+            "team_paper_id": paper["id"], "created_at": now()})
+        count, total, copied = count + 1, total + len(data), copied + 1
+    return copied
+
+
 def feature_delta(team: dict, key: str) -> tuple[list[str], list[str]]:
     """Features added and removed since the previous project review (second -> third)."""
     current = active_features(team)
@@ -285,8 +315,12 @@ def default_instruction(team: dict, key: str, is_new_build: bool, copied: bool) 
     own = {f["text"] for f in team.get("features") or [] if f.get("own")}
     listing = "\n".join(f"- {f}{' (added by the team)' if f in own else ''}" for f in feats)
     if is_new_build:
-        return (f"Build this student project for the {BY_KEY[key]['label']}.\n\n"
+        text = (f"Build this student project for the {BY_KEY[key]['label']}.\n\n"
                 f"It must include these features:\n{listing or '- (no features listed: choose suitable ones)'}")
+        if any(p.get("content_type") == "application/pdf" for p in team.get("papers") or []):
+            text += ("\n\nThe team's base papers are attached. Where they fit this project, follow the method, "
+                     "algorithms and datasets they describe, and name the papers in the README.")
+        return text
     added, removed = feature_delta(team, key)
     if key == "second":
         lines = [f"Customise this project for a student team's {BY_KEY[key]['label']}."]
@@ -320,6 +354,7 @@ async def start_project_run(team_id: str, key: str, instruction: str, by: str) -
         raise HTTPException(400, "Only the second and third reviews include the project.")
     team = await get_team(team_id)
     project, is_new = await ensure_builder_project(team)
+    await copy_papers_to_project(team, project["_id"])
     db = get_db()
     if is_new:
         listing = "\n".join(f"- {f}" for f in active_features(team))

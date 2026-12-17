@@ -241,6 +241,7 @@ class TeamEdit(BaseModel):
     description: str | None = Field(default=None, min_length=10, max_length=6000)
     tech_stack: str | None = Field(default=None, max_length=300)
     college: str | None = Field(default=None, max_length=200)
+    degree: str | None = Field(default=None, max_length=80)
     department: str | None = Field(default=None, max_length=200)
     guide: str | None = Field(default=None, max_length=200)
     confirmed: bool | None = None
