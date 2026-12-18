@@ -16,8 +16,8 @@ from ..db import get_db
 from ..storage import file_ref, get_storage
 from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate, features_editable,
                      read_upload, review_rules, student_view)
-from .service import get_team, now, review_template, set_review
-from .stages import BY_KEY, STAGE_KEYS, empty_review
+from .service import get_team, now, review_template, set_review, start_new_modification, submit_modification
+from .stages import BY_KEY, MOD_KEY, STAGE_KEYS, empty_review
 from . import suggest
 
 router = APIRouter(prefix="/api")
@@ -229,7 +229,7 @@ async def save_features(body: FeaturesUpdate, team: dict = Depends(current_team)
 
 @router.get("/student/me/feature-suggestions")
 async def feature_suggestions(refresh: bool = False, team: dict = Depends(current_team)):
-    """AI feature ideas from the team's domain, title and description. Cached on the team until those change."""
+    """Feature ideas from the team's domain, title and description. Cached on the team until those change."""
     key = suggest.feature_key(team)
     cached = team.get("feature_suggestions") or {}
     if not refresh and cached.get("key") == key and cached.get("items"):
@@ -343,8 +343,28 @@ async def submit_review(key: str, team: dict = Depends(current_team)):
         raise HTTPException(400, "Upload your college's PPT template first.")
     if st["features"] and not [f for f in team.get("features") or [] if not f.get("removed")]:
         raise HTTPException(400, "Add your project's features before you submit this review.")
-    await set_review(team["_id"], key, {"status": "submitted", "submitted_at": now(), "counsellor_note": ""})
+    if key == MOD_KEY:
+        await submit_modification(team)
+    else:
+        await set_review(team["_id"], key, {"status": "submitted", "submitted_at": now(), "counsellor_note": ""})
     return student_view(await get_team(team["_id"]))
+
+
+@router.post("/student/me/modifications/new")
+async def new_modification(team: dict = Depends(current_team)):
+    """Start another modification request after the last one was released."""
+    await start_new_modification(team)
+    return student_view(await get_team(team["_id"]))
+
+
+@router.get("/student/me/modifications/{n}/files/{slot}")
+async def download_modification_file(n: int, slot: str, team: dict = Depends(current_team)):
+    """A file released for an earlier modification request."""
+    entry = next((h for h in (team.get("modifications") or {}).get("history") or [] if h.get("n") == n), None)
+    ref = ((entry or {}).get("outputs") or {}).get(slot) if slot in ("ppt", "report", "zip") else None
+    if not ref:
+        raise HTTPException(404, "File not found")
+    return await get_storage().download_response(ref)
 
 
 @router.get("/student/me/reviews/{key}/files/{slot}")

@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -106,6 +107,15 @@ class Settings(BaseSettings):
     portal_model: str = ""
     portal_effort: str = "medium"
 
+    # Reports are written by the first provider in this list that has credit left: when one runs out
+    # (or fails) part-way, the next one continues. Providers: gemini, openai, claude.
+    # Keys: GEMINI_API_KEY (or Gemini), OPENAI_API_KEY (or Chatgpt), ANTHROPIC_API_KEY.
+    report_providers: str = "gemini,openai,claude"
+    gemini_model: str = "gemini-flash-latest"
+    openai_model: str = "gpt-4.1"
+    # Generated reports are planned to reach at least this many pages (A4, 12 pt, 1.5 line spacing).
+    report_min_pages: int = 50
+
     # Counsellors (signed in here or through the CRM) can't download team files or project ZIPs;
     # they check them with Preview. CRM admins can always download. Set true to allow counsellors.
     counsellor_downloads: bool = False
@@ -145,6 +155,19 @@ class Settings(BaseSettings):
     def content_model(self) -> str:
         return self.portal_model or self.claude_model
 
+    @staticmethod
+    def gemini_key() -> str:
+        return _env_key("GEMINI_API_KEY", "Gemini", "GEMINI", "GOOGLE_API_KEY")
+
+    @staticmethod
+    def openai_key() -> str:
+        return _env_key("Chatgpt", "CHATGPT", "OPENAI_API_KEY")
+
+    def report_provider_order(self) -> list[str]:
+        known = ("gemini", "openai", "claude")
+        out = [p.strip().lower() for p in self.report_providers.split(",") if p.strip().lower() in known]
+        return list(dict.fromkeys(out)) or list(known)
+
     def model_choices(self) -> list[str]:
         out = [self.claude_model]
         for m in self.claude_model_choices.split(","):
@@ -176,6 +199,15 @@ class Settings(BaseSettings):
             if isinstance(s, dict) and s.get("name") and s.get("url"):
                 servers.append(s)
         return servers
+
+
+def _env_key(*names: str) -> str:
+    """The first non-empty environment variable of these names (keys pasted into .env under any of them)."""
+    for name in names:
+        value = (os.environ.get(name) or "").strip().strip('"').strip("'")
+        if value:
+            return value
+    return ""
 
 
 @lru_cache

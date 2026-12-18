@@ -18,9 +18,10 @@ from ..db import get_db
 from ..storage import get_storage
 from . import preview as previews
 from .common import counsellor_view, read_upload, team_summary
-from .service import (attach_project_zip, default_instruction, ensure_builder_project, get_team, job_running, now,
-                      save_output, set_review, start_job, start_project_run)
-from .stages import BY_KEY, STAGE_KEYS, empty_review
+from .service import (accept_modification, attach_project_zip, auto_generate, default_instruction, delete_team_project,
+                      ensure_builder_project, get_team, job_running, now, save_output, set_review, start_job,
+                      start_project_run)
+from .stages import BY_KEY, MOD_KEY, STAGE_KEYS, empty_review
 
 router = APIRouter(prefix="/api")
 auth_router = APIRouter(prefix="/api/auth/counsellor")
@@ -311,8 +312,11 @@ async def delete_team(team_id: str, _: dict = Depends(require_counsellor)):
     for r in team["reviews"].values():
         refs += [x for x in (r.get("template"), r.get("report_template")) if x]
         refs += [x for x in (r.get("outputs") or {}).values() if x]
+    for h in (team.get("modifications") or {}).get("history") or []:
+        refs += [x for x in (h.get("outputs") or {}).values() if x]
     for ref in refs:
         await storage.delete(ref["key"])
+    await delete_team_project(team)  # the team's own project copy goes too, so the number can start fresh
     await get_db().teams.delete_one({"_id": team_id})
     return Response(status_code=204)
 
@@ -431,15 +435,31 @@ async def remove_output(team_id: str, key: str, what: str, _: dict = Depends(req
 
 @router.post("/counsellor/teams/{team_id}/reviews/{key}/approve")
 async def approve(team_id: str, key: str, body: Note, me_: dict = Depends(require_counsellor)):
-    st = _stage(key)
+    """Approve what the team submitted. Everything the review produces (project, presentation, report) is then
+    generated automatically and appears in the team's portal as each file is ready."""
+    _stage(key)
     team = await get_team(team_id)
-    outputs = team["reviews"][key].get("outputs") or {}
-    if not outputs.get("ppt"):
-        raise HTTPException(400, "Generate or upload the presentation before approving.")
-    if st["project"] and not outputs.get("zip"):
-        raise HTTPException(400, "Attach the project ZIP before approving this review.")
-    await set_review(team_id, key, {"status": "approved", "approved_at": now(),
-                                    "approved_by": me_.get("name") or me_["sub"], "counsellor_note": body.note.strip()})
+    review = team["reviews"][key]
+    if review["status"] != "submitted":
+        raise HTTPException(409, "The team has not submitted this review yet." if review["status"] in ("open", "returned")
+                            else "This review is already approved.")
+    by = me_.get("name") or me_["sub"]
+    fields = {"status": "approved", "approved_at": now(), "approved_by": by, "counsellor_note": body.note.strip()}
+    if key == MOD_KEY and review.get("request_status") != "accepted":
+        fields.update({"request_status": "accepted", "accepted_at": now(), "accepted_by": by})
+    await set_review(team_id, key, fields)
+    await auto_generate(team_id, key, by)
+    return await _team_detail(team_id)
+
+
+@router.post("/counsellor/teams/{team_id}/reviews/{key}/retry")
+async def retry(team_id: str, key: str, me_: dict = Depends(require_counsellor)):
+    """Generate again whatever an approved review is still missing (after a failure)."""
+    _stage(key)
+    team = await get_team(team_id)
+    if team["reviews"][key]["status"] != "approved":
+        raise HTTPException(409, "Approve the review first; its files are then generated automatically.")
+    await auto_generate(team_id, key, me_.get("name") or me_["sub"])
     return await _team_detail(team_id)
 
 
@@ -448,9 +468,44 @@ async def return_review(team_id: str, key: str, body: Note, _: dict = Depends(re
     _stage(key)
     if not body.note.strip():
         raise HTTPException(400, "Tell the team what to change.")
-    await set_review(team_id, key, {"status": "returned", "counsellor_note": body.note.strip(),
-                                    "approved_at": None, "approved_by": None})
+    fields = {"status": "returned", "counsellor_note": body.note.strip(), "approved_at": None, "approved_by": None}
+    if key == MOD_KEY:
+        fields.update({"request_status": "returned", "accepted_at": None, "accepted_by": None})
+    await set_review(team_id, key, fields)
     return await _team_detail(team_id)
+
+
+@router.post("/counsellor/teams/{team_id}/modifications/accept")
+async def accept_request(team_id: str, body: Note, me_: dict = Depends(require_counsellor)):
+    """Accept the team's modification request, so the project can be rebuilt for it."""
+    await accept_modification(team_id, body.note, me_.get("name") or me_["sub"])
+    return await _team_detail(team_id)
+
+
+def _history_ref(team: dict, n: int, slot: str) -> dict:
+    entry = next((h for h in (team.get("modifications") or {}).get("history") or [] if h.get("n") == n), None)
+    ref = ((entry or {}).get("outputs") or {}).get(slot)
+    if not ref:
+        raise HTTPException(404, "File not found")
+    return ref
+
+
+@router.get("/counsellor/teams/{team_id}/modifications/{n}/preview/{slot}")
+async def preview_history_file(team_id: str, n: int, slot: str, _: dict = Depends(require_counsellor)):
+    ref = _history_ref(await get_team(team_id), n, slot)
+    data = await get_storage().get(ref["key"])
+    try:
+        out = await asyncio.to_thread(previews.preview, ref.get("name", ""), data)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(422, f"This file could not be read for a preview ({type(e).__name__}).")
+    return {"name": ref.get("name"), "size": ref.get("size"), "at": ref.get("at"), "by": ref.get("by"), **out}
+
+
+@router.get("/counsellor/teams/{team_id}/modifications/{n}/files/{slot}")
+async def download_history_file(team_id: str, n: int, slot: str, me_: dict = Depends(require_counsellor)):
+    if not can_download(me_):
+        raise HTTPException(403, NO_DOWNLOADS)
+    return await get_storage().download_response(_history_ref(await get_team(team_id), n, slot))
 
 
 @router.post("/counsellor/teams/{team_id}/reviews/{key}/reopen")

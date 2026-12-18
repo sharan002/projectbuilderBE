@@ -230,21 +230,21 @@ class RunManager:
         except RunFailed as e:
             error = str(e)
         except anthropic.AuthenticationError:
-            error = "Claude API authentication failed. Check ANTHROPIC_API_KEY in your .env file."
+            error = "Build service authentication failed. Check ANTHROPIC_API_KEY in your .env file."
         except anthropic.PermissionDeniedError as e:
-            error = f"Claude API permission denied: {e.message}"
+            error = f"Build service permission denied: {e.message}"
         except anthropic.NotFoundError as e:
-            error = f"Claude API: model or endpoint not found ({e.message}). Check CLAUDE_MODEL."
+            error = f"Build service: model or endpoint not found ({e.message}). Check CLAUDE_MODEL."
         except anthropic.RateLimitError:
-            error = "Claude API rate limit reached (after retries). Wait a minute and use Retry."
+            error = "Build service rate limit reached (after retries). Wait a minute and use Retry."
         except anthropic.BadRequestError as e:
-            error = f"Claude API rejected the request: {e.message}"
+            error = f"Build service rejected the request: {e.message}"
         except anthropic.APIStatusError as e:
-            error = f"Claude API error {e.status_code}: {e.message}"
+            error = f"Build service error {e.status_code}: {e.message}"
         except anthropic.APIConnectionError:
-            error = "Could not reach the Claude API. Check the server's internet connection."
+            error = "Could not reach the build service. Check the server's internet connection."
         except anthropic.AnthropicError as e:
-            error = f"Claude client error: {e}"
+            error = f"Build service client error: {e}"
         except Exception as e:  # noqa: BLE001 - surface anything unexpected to the UI
             log.exception("run %s crashed", run_id)
             error = f"Internal error: {e}"
@@ -491,7 +491,7 @@ class RunManager:
                 await emitter.end_block()
                 json_retries += 1
                 if json_retries > 2:
-                    raise RunFailed("Claude repeatedly produced unparseable tool input.")
+                    raise RunFailed("The builder repeatedly produced unreadable output. Use Retry to continue.")
                 await emitter.emit("status", text="Received malformed tool input; retrying the turn.")
                 continue
 
@@ -509,7 +509,7 @@ class RunManager:
             if response.stop_reason == "refusal":
                 details = getattr(response, "stop_details", None)
                 why = getattr(details, "explanation", None) or "no details"
-                raise RunFailed(f"Claude declined this request ({why}). Rephrase the project description or change request.")
+                raise RunFailed(f"The builder declined this request ({why}). Rephrase the project description or change request.")
 
             messages.append({"role": "assistant", "content": response.content})
 
@@ -525,7 +525,7 @@ class RunManager:
 
             if response.stop_reason == "max_tokens":
                 # A truncated tool input can still parse as a (wrong) partial object: never run it.
-                await emitter.emit("status", text="Output limit reached mid-response; asking Claude to continue in smaller pieces.")
+                await emitter.emit("status", text="Output limit reached mid-response; continuing in smaller pieces.")
                 if tool_uses:
                     messages.append({"role": "user", "content": [
                         {"type": "tool_result", "tool_use_id": tu.id, "is_error": True,
@@ -549,8 +549,8 @@ class RunManager:
                     nudge = NUDGE_NO_FINISH
                 nudges += 1
                 if nudges > s.max_finish_nudges:
-                    raise RunFailed("Claude stopped repeatedly without completing the task. Use Retry to continue.")
-                await emitter.emit("status", text="Claude paused before finishing; asking it to continue.")
+                    raise RunFailed("The builder stopped repeatedly without completing the task. Use Retry to continue.")
+                await emitter.emit("status", text="Paused before finishing; continuing.")
                 messages.append({"role": "user", "content": nudge})
                 continue
 

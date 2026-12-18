@@ -38,10 +38,10 @@ EFFORT = "low"
 IDEAS_SCHEMA = _obj({"ideas": {"type": "array", "items": _obj({"title": _STR, "intro": _STR, "domain": _STR})}})
 FEATURES_SCHEMA = _obj({"features": {"type": "array", "items": _STR}})
 
-IDEAS_SYSTEM = """You suggest final-year project ideas for engineering and computer-science student teams in Indian colleges (a team of 1 to 4 students, one academic year).
+IDEAS_SYSTEM = """You suggest final-year project ideas for student teams in Indian colleges (engineering, science, computer applications and management degrees; a team of 1 to 4 students, one academic year).
 
 The students tell you some of these:
-- <degree> and <department>: what they study. Ideas fit what a team from that department can build and defend in a viva, using the subjects it teaches (for a non-computing department, software that serves that field, for example a structural-load calculator for Civil or a machine-health monitor for Mechanical).
+- <degree> and <department>: what they study (for B.Sc and M.Sc the department is their subject, for example Physics or Microbiology). Ideas fit what a team with that degree and subject can build and defend in a viva, at that degree's level, using what the subject teaches (for a non-computing subject, software that serves that field, for example a structural-load calculator for Civil, a lab-sample tracker for Microbiology, or a spectrum-analysis tool for Physics).
 - <domain>: the area the project belongs to. Every idea belongs to it.
 - <idea>: the project they have in mind, in their own words. Every idea is a concrete, buildable version of it: keep its purpose and users, make it specific, and vary the approach or scope between ideas. Do not drift to unrelated topics.
 - <interests>: technologies or kinds of app they like. Lean towards them.
@@ -146,7 +146,7 @@ async def _ask(system: str, text: str, schema: dict) -> dict:
         raise HTTPException(429, "Suggestions are busy right now. Try again in a minute.") from e
     except anthropic.APIError as e:
         log.error("suggestions failed: %s", e)
-        raise HTTPException(503, "AI suggestions are not available right now. Try again in a minute.") from e
+        raise HTTPException(503, "Suggestions are not available right now. Try again in a minute.") from e
 
 
 # ---------------------------------------------------------------- project ideas (registration)

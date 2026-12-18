@@ -453,8 +453,10 @@ def _is_closing(spec: dict) -> bool:
     return kind == "bullets" and empty
 
 
-def build_deck(template: bytes | None, plan: dict) -> bytes:
-    """Create the presentation described by `plan` (see content.DECK_SCHEMA) in the template."""
+def build_deck(template: bytes | None, plan: dict, meta: dict | None = None) -> bytes:
+    """Create the presentation described by `plan` (see content.DECK_SCHEMA) in the template.
+
+    `meta` ({author, title}) replaces the file's document properties, which otherwise name the library."""
     from pptx import Presentation
 
     prs = Presentation(io.BytesIO(template)) if template else Presentation()
@@ -548,6 +550,7 @@ def build_deck(template: bytes | None, plan: dict) -> bytes:
 
     if n_orig:
         drop_first_slides(prs, n_orig)
+    set_properties(prs.core_properties, meta or {})
     out = io.BytesIO()
     prs.save(out)
     return out.getvalue()
@@ -577,3 +580,15 @@ def _find_layout(prs, wanted: tuple[str, ...], fallback: int):
             return layout
     layouts = list(prs.slide_layouts)
     return layouts[min(fallback, len(layouts) - 1)]
+
+
+def set_properties(props, meta: dict) -> None:
+    """Document properties for a generated file: the team as author, nothing about the tooling."""
+    author = str(meta.get("author") or "")[:200]
+    props.author = author
+    props.last_modified_by = author
+    props.title = str(meta.get("title") or "")[:250]
+    props.comments = ""
+    props.subject = str(meta.get("subject") or "")[:250]
+    props.keywords = ""
+    props.category = ""

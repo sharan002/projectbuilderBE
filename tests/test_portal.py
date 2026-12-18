@@ -219,6 +219,62 @@ def test_feature_delta_and_instructions():
     assert added == ["Email alerts"] and removed == []
     assert "Email alerts" in default_instruction(team, "third", is_new_build=False, copied=True)
 
+    # Modifications: after a released round, the next request is compared with that round's features.
+    from app.portal.stages import modification_count
+    team["reviews"]["third"].update({"status": "approved", "student_note": "Add alerts"})
+    assert modification_count(team) == 1  # a team from before the counter counts its one request
+    team["modifications"] = {"count": 1, "history": [{"n": 1, "features_snapshot": ["Login", "QR issue", "Email alerts"]}]}
+    team["reviews"]["third"] = {**empty_review(), "student_note": "Dark mode please", "request_no": 2}
+    added, removed = feature_delta(team, "third")
+    assert added == [] and removed == []
+    text = default_instruction(team, "third", is_new_build=False, copied=True)
+    assert "Modification request #2" in text and "Dark mode please" in text
+
+
+def test_full_report_builder():
+    import io
+    from docx import Document
+    from app.portal import figures, reportgen
+    from app.portal.report import clean_sections, word_targets
+
+    para = "The proposed system records attendance and stores it for analysis by the department. " * 10
+    sections = clean_sections({"sections": [
+        {"heading": "Overview", "blocks": [
+            {"type": "paragraph", "text": para}, {"type": "bullet", "text": "Role-based login"},
+            {"type": "subheading", "text": "Scope"},
+            {"type": "table", "text": "Requirements", "columns": ["Item", "Detail"], "rows": [["RAM", "8 GB"]]},
+            {"type": "table", "text": "Broken", "columns": ["Only one"], "rows": [["x"]]},  # dropped: one column
+            {"type": "figure", "text": "Architecture", "figure_kind": "layers", "nodes": [],
+             "groups": [{"name": "UI", "items": ["React"]}, {"name": "API", "items": ["FastAPI"]}]},
+            {"type": "figure", "text": "Flow", "figure_kind": "flow", "nodes": ["A", "B", "C", "D", "E"], "groups": []}]}]})
+    assert [b["type"] for b in sections[0]["blocks"]] == ["paragraph", "bullet", "subheading", "table", "figure", "figure"]
+    plan = {"keep_blocks": 0, "fills": [], "kept_pages": [], "abstract": para, "keywords": ["attendance"],
+            "acknowledgement": para, "abbreviations": [{"abbr": "API", "full": "Application Programming Interface"}],
+            "references": ["A. Rao, \"Attendance systems,\" IEEE Access, 2021."],
+            "chapters": [{"title": "Introduction", "sections": sections}, {"title": "Design", "sections": sections}],
+            "appendix": [{"path": "app/main.py", "code": "print('hi')\nprint('bye')"}]}
+    items = reportgen.body_items(plan)
+    assert items[0] == ("h1", "1. INTRODUCTION") and ("h2", "2.1 Overview") in items and ("h3", "1.1.1 Scope") in items
+    assert any(i[0] == "table" and i[1] == "Table 2.1: Requirements" for i in items)
+    assert any(i[0] == "figure" and i[1] == "Figure 1.2: Flow" for i in items)
+    assert reportgen.estimate_pages(plan) >= 10
+    for b in (s for s in sections[0]["blocks"] if s["type"] == "figure"):
+        assert abs(len(figures.render(b)) > 1000)
+    cover = {"title": "Smart Attendance", "review": "Final Project Report", "members": ["Asha (1)"], "guide": "Dr. Rao",
+             "degree": "B.E.", "department": "CSE", "college": "ABC College", "year": "2026", "academic_year": "2026-27"}
+    data = reportgen.build_full_report(None, plan, cover, {"author": "Asha", "title": "Smart Attendance"})
+    doc = Document(io.BytesIO(data))
+    text = "\n".join(p.text for p in doc.paragraphs)
+    for needed in ("BONAFIDE CERTIFICATE", "DECLARATION", "ACKNOWLEDGEMENT", "ABSTRACT", "TABLE OF CONTENTS",
+                   "LIST OF TABLES", "LIST OF FIGURES", "LIST OF ABBREVIATIONS", "1. INTRODUCTION", "REFERENCES",
+                   "APPENDIX A: SAMPLE CODE", "Table 1.1: Requirements", "Figure 2.2: Flow"):
+        assert needed in text, needed
+    xml = doc.element.xml
+    assert 'TOC \\o "1-3"' in xml and 'Table Caption,1' in xml and 'Figure Caption,1' in xml
+    assert len(doc.sections) == 2 and len(doc.inline_shapes) == 4
+    assert doc.core_properties.author == "Asha" and "python" not in (doc.core_properties.comments or "")
+    assert word_targets([{"title": "Introduction", "sections": [1] * 5}, {"title": "Conclusion", "sections": [1] * 5}], 4000)[0] > 2000
+
 
 def test_previews_of_review_files():
     from app.portal import preview

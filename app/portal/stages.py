@@ -1,4 +1,10 @@
-"""The four reviews and what each one produces."""
+"""The four reviews and what each one produces.
+
+The last stage (key "third", kept for stored data) is "Modifications": after the Second Review the team
+can ask for changes (new or removed features and a note) any number of times. Each request is counted;
+the counsellor first accepts it (only then can the project be rebuilt), then releases the updated files.
+After a release the team can start another request; the released round moves to the team's
+modification history (team.modifications.history)."""
 
 STAGES = [
     {
@@ -31,7 +37,7 @@ STAGES = [
         ),
     },
     {
-        "key": "third", "label": "Third Review",
+        "key": "third", "label": "Modifications",
         "report": True, "project": True, "features": True,
         "outline": (
             "Title slide; Abstract; Objectives; System architecture (diagram); Complete module list; Implementation "
@@ -63,8 +69,35 @@ def empty_review() -> dict:
         "counsellor_note": "",
         "approved_at": None,
         "approved_by": None,
+        # Modifications only: the request being worked on.
+        "request_no": None,          # which request this is (1, 2, ...)
+        "request_status": None,      # pending -> accepted (project may be rebuilt); returned when sent back
+        "request_added": [],         # features the request adds / removes, at the time it was sent
+        "request_removed": [],
+        "accepted_at": None,
+        "accepted_by": None,
     }
 
 
 def stage_index(key: str) -> int:
     return STAGE_KEYS.index(key)
+
+
+MOD_KEY = "third"   # the Modifications stage
+
+
+def modification_count(team: dict) -> int:
+    """How many modification requests the team has sent (teams from before the counter count their one request)."""
+    stored = int((team.get("modifications") or {}).get("count") or 0)
+    if not stored and ((team.get("reviews") or {}).get(MOD_KEY) or {}).get("status") in ("submitted", "returned", "approved"):
+        return 1
+    return stored
+
+
+def feature_baseline(team: dict) -> list[str]:
+    """The feature list the team's project had before the current modification request: the last
+    released modification, else the Second Review build."""
+    for h in reversed((team.get("modifications") or {}).get("history") or []):
+        if h.get("features_snapshot") is not None:
+            return h["features_snapshot"]
+    return ((team.get("reviews") or {}).get("second") or {}).get("features_snapshot") or []

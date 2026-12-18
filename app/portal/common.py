@@ -10,7 +10,8 @@ from fastapi import HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from ..config import get_settings
-from .stages import BY_KEY, EDITABLE, STAGE_KEYS, STAGES, empty_review, stage_index
+from .stages import (BY_KEY, EDITABLE, MOD_KEY, STAGE_KEYS, STAGES, empty_review, feature_baseline, modification_count,
+                     stage_index)
 
 PHONE = r"^\d{10}$"
 
@@ -95,7 +96,8 @@ def review_rules(team: dict, key: str) -> dict:
 
 
 def features_editable(team: dict) -> bool:
-    """Features can be changed until the Second Review is submitted, then again for the Third Review."""
+    """Features can be changed until the Second Review is submitted, then again while the team prepares a
+    modification request (not while one is with the counsellor)."""
     r = team["reviews"]
     if r["second"]["status"] != "approved":
         return r["second"]["status"] in EDITABLE
@@ -125,8 +127,22 @@ def student_view(team: dict) -> dict:
             "counsellor_note": r.get("counsellor_note", "") if r["status"] in ("returned", "approved") else "",
             "approved_at": _iso(r.get("approved_at")),
             "outputs": {w: public_ref(ref) for w, ref in (r.get("outputs") or {}).items() if ref} if approved else {},
+            # approved: files still being generated, and whether something went wrong (the counsellor retries)
+            "preparing": _preparing(team["_id"], r) if approved else [],
+            "delayed": bool(_problems(r)) if approved else False,
             **review_rules(team, k),
         }
+        if k == MOD_KEY:
+            before = feature_baseline(team)
+            now_on = [f["text"] for f in team.get("features") or [] if not f.get("removed")]
+            reviews[k].update({
+                "request_no": r.get("request_no"), "request_status": r.get("request_status"),
+                "request_added": r.get("request_added") or [], "request_removed": r.get("request_removed") or [],
+                "accepted_at": _iso(r.get("accepted_at")),
+                # what a request sent now would change (shown while the team prepares it)
+                "pending_added": [f for f in now_on if f not in before] if before else [],
+                "pending_removed": [f for f in before if f not in now_on],
+            })
     return {
         "id": team["_id"],
         "phone": team["phone"],
@@ -149,8 +165,36 @@ def student_view(team: dict) -> dict:
         "papers": [{"id": p["id"], **public_ref(p)} for p in team.get("papers") or []],
         "reviews": reviews,
         "stages": [{k: s[k] for k in ("key", "label", "report", "project", "features")} for s in STAGES],
+        "modifications": modifications_view(team, released_only=True),
         "created_at": _iso(team.get("created_at")),
     }
+
+
+def _preparing(team_id: str, review: dict) -> list[str]:
+    from .service import preparing
+
+    return preparing(team_id, review)
+
+
+def _problems(review: dict) -> list[str]:
+    from .service import problems
+
+    return problems(review)
+
+
+def modifications_view(team: dict, released_only: bool = False) -> dict:
+    """The team's modification requests: how many were sent, and the earlier released rounds."""
+    history = []
+    for h in (team.get("modifications") or {}).get("history") or []:
+        history.append({
+            "n": h.get("n"), "requested_at": _iso(h.get("requested_at")), "note": h.get("note", ""),
+            "added": h.get("added") or [], "removed": h.get("removed") or [],
+            "accepted_at": _iso(h.get("accepted_at")), "approved_at": _iso(h.get("approved_at")),
+            "counsellor_note": h.get("counsellor_note", ""), "project_version": h.get("project_version"),
+            "outputs": {w: public_ref(ref) for w, ref in (h.get("outputs") or {}).items() if ref},
+            **({} if released_only else {"accepted_by": h.get("accepted_by"), "approved_by": h.get("approved_by")}),
+        })
+    return {"count": modification_count(team), "released": len(history), "history": history}
 
 
 def counsellor_view(team: dict) -> dict:
@@ -165,7 +209,12 @@ def counsellor_view(team: dict) -> dict:
             "approved_by": r.get("approved_by"),
             "project_version": r.get("project_version"),
             "features_snapshot": r.get("features_snapshot"),
+            "auto": r.get("auto"),
+            "problems": _problems(r) if r["status"] == "approved" else [],
         })
+        if k == MOD_KEY:
+            out["reviews"][k]["accepted_by"] = r.get("accepted_by")
+    out["modifications"] = modifications_view(team)
     out.update({"catalog_id": team.get("catalog_id"), "builder_project_id": team.get("builder_project_id"),
                 "crm_lead_id": team.get("crm_lead_id"), "updated_at": _iso(team.get("updated_at"))})
     return out
@@ -178,12 +227,16 @@ def team_summary(team: dict) -> dict:
                    "has_ppt": bool((team["reviews"][k].get("outputs") or {}).get("ppt"))}
                for k in STAGE_KEYS}
     lead = (team.get("members") or [{}])[0]
+    mod = team["reviews"][MOD_KEY]
     return {
         "id": team["_id"], "title": team.get("title", ""), "domain": team.get("domain", ""),
         "lead": lead.get("name", ""), "members": len(team.get("members", [])), "phone": team["phone"],
         "college": team.get("college", ""), "confirmed": team.get("confirmed", False), "own": team.get("own", False),
         "builder_project_id": team.get("builder_project_id"), "crm_lead_id": team.get("crm_lead_id"), "reviews": reviews,
         "waiting": [k for k in STAGE_KEYS if team["reviews"][k]["status"] == "submitted"],
+        "modifications": {"count": modification_count(team), "status": mod["status"],
+                          "request_status": mod.get("request_status"),
+                          "released": len((team.get("modifications") or {}).get("history") or [])},
         "created_at": _iso(team.get("created_at")), "updated_at": _iso(team.get("updated_at")),
     }
 

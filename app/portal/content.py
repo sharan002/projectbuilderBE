@@ -67,7 +67,8 @@ Accuracy rules:
 - Describe the team's project as given: its title, description, features and (when provided) the real implementation notes. Do not invent features the project does not have.
 - References and the literature survey: prefer the team's base papers when they are attached and summarise them faithfully. Otherwise cite only sources you are certain exist (well-known papers, standard textbooks, official documentation) with authors and year. Never invent titles, authors, DOIs, URLs or results. Fewer real references are better than many doubtful ones.
 - Do not invent measured numbers (accuracy, test counts, performance). Where results belong, describe what is measured and how, or use values given in the project notes.
-- Plain, formal academic English. No emoji."""
+- Plain, formal academic English. No emoji.
+- Write as the student team. Never mention AI, language models, ChatGPT, Gemini, Claude, or that any text, code or content was generated automatically."""
 
 DECK_SYSTEM = COMMON_RULES + """
 
@@ -152,14 +153,14 @@ async def _structured(system: str, content: list, schema: dict, max_tokens: int,
     async with manager.client.beta.messages.stream(**params) as stream:
         msg = await stream.get_final_message()
     if msg.stop_reason == "refusal":
-        raise ContentError("Claude declined to write this content. Edit the project description and try again.")
+        raise ContentError("The content could not be written for this project. Edit the project description and try again.")
     if msg.stop_reason == "max_tokens":
         raise ContentError("The content was too long and got cut off. Try again with shorter instructions.")
     text = next((b.text for b in msg.content if b.type == "text"), "")
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
-        raise ContentError(f"Claude returned content that could not be read ({e}).") from e
+        raise ContentError(f"The generated content could not be read ({e}).") from e
 
 
 def _user_content(paper_blocks: list, text: str) -> list:

@@ -63,7 +63,7 @@ async def lifespan(app: FastAPI):
     await close_db()
 
 
-app = FastAPI(title="AI Project Builder and Student Review Portal", lifespan=lifespan)
+app = FastAPI(title="Project Builder and Student Review Portal", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",")],
@@ -261,7 +261,7 @@ async def read_file(project_id: str, path: str = Query(...)):
 async def write_file(project_id: str, body: FileWrite):
     project = await get_project_or_404(project_id)
     if project.get("active_run_id"):
-        raise HTTPException(409, "The AI is currently working on this project. Wait for it to finish or stop it.")
+        raise HTTPException(409, "A build is currently running on this project. Wait for it to finish or stop it.")
     try:
         path = normalize_path(body.path)
     except WorkspaceError as e:
@@ -282,7 +282,7 @@ async def write_file(project_id: str, body: FileWrite):
 async def delete_file(project_id: str, path: str = Query(...)):
     project = await get_project_or_404(project_id)
     if project.get("active_run_id"):
-        raise HTTPException(409, "The AI is currently working on this project.")
+        raise HTTPException(409, "A build is currently running on this project.")
     db = get_db()
     res = await db.files.delete_one({"project_id": project_id, "path": path})
     if not res.deleted_count:
@@ -436,7 +436,7 @@ async def download_version(project_id: str, version: int, request: Request):
 async def restore_version(project_id: str, version: int):
     project = await get_project_or_404(project_id)
     if project.get("active_run_id"):
-        raise HTTPException(409, "The AI is currently working on this project.")
+        raise HTTPException(409, "A build is currently running on this project.")
     db = get_db()
     v = await db.versions.find_one({"project_id": project_id, "version": version})
     if not v or not v.get("zip"):
