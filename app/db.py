@@ -10,7 +10,7 @@ def get_db():
     if _client is None:
         s = get_settings()
         _client = AsyncMongoClient(s.mongo_url, tz_aware=True)
-    return _client[get_settings().mongo_db]
+    return _client[get_settings().mongo_database()]
 
 
 async def init_db() -> None:

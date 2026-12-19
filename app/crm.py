@@ -1,11 +1,15 @@
 """Calls from this server to the CRM backend.
 
-Students may register and sign in only while their CRM lead is in the "Final Year Project" stage
-(when CRM_INTEGRATION_SECRET and CRM_API_URL are set and CRM_GATE_STUDENTS is true).
+Students may register and sign in only while their CRM lead is in the Final Year Project flow (course
+"Final Year Project" and pipeline "Enrolled", or the older pipeline stage "Final Year Project"), when
+CRM_INTEGRATION_SECRET and CRM_API_URL are set and CRM_GATE_STUDENTS is true.
+
+When a team submits a review or a modification request, the CRM is told so it can WhatsApp the counsellor.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import httpx
@@ -51,3 +55,49 @@ async def require_fyp_lead(phone: str) -> dict | None:
     if not lead:
         raise HTTPException(403, NOT_IN_STAGE)
     return lead
+
+
+# ---------------------------------------------------------------- counsellor notifications
+
+_background: set = set()  # keeps notification tasks alive until they finish
+
+
+async def _post_notify(payload: dict) -> None:
+    s = get_settings()
+    url = s.crm_api_url.rstrip("/") + "/internal/fyp/notify"
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            res = await client.post(url, json=payload, headers={"x-fyp-secret": s.crm_integration_secret.strip()})
+        if res.status_code != 200:
+            log.warning("CRM notify (%s) returned %s: %s", payload.get("event"), res.status_code, res.text[:200])
+    except httpx.HTTPError as e:
+        log.warning("CRM notify (%s) failed: %s", payload.get("event"), e)
+
+
+def notify_counsellor(team: dict, event: str, **details) -> None:
+    """Tell the team's CRM counsellor (WhatsApp, sent by the CRM) that the team is waiting for them.
+
+    event: "review_submitted" (details: review, note) or "modification_requested" (details: added,
+    removed, note, request_no). Runs in the background and never fails the student's request; does
+    nothing unless the CRM integration is set up and the team is linked to a lead or counsellor."""
+    s = get_settings()
+    if not (s.crm_enabled() and s.crm_api_url.strip()):
+        return
+    if not (team.get("crm_lead_id") or team.get("crm_counsellor")):
+        return
+    members = team.get("members") or [{}]
+    payload = {
+        "event": event,
+        "lead_id": team.get("crm_lead_id") or "",
+        "counsellor": team.get("crm_counsellor") or "",
+        "student": (members[0] or {}).get("name", ""),
+        "phone": team.get("phone", ""),
+        "title": team.get("title", ""),
+        **details,
+    }
+    try:
+        task = asyncio.get_running_loop().create_task(_post_notify(payload))
+    except RuntimeError:  # no running loop (should not happen inside a request)
+        return
+    _background.add(task)
+    task.add_done_callback(_background.discard)

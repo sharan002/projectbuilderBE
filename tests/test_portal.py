@@ -419,6 +419,97 @@ def test_suggestion_cleanup():
     assert lim.allow("x") and lim.allow("x") and not lim.allow("x") and lim.allow("y")
 
 
+def test_project_assistant_context_and_tools():
+    """The assistant sees only released files: decks, reports and the project ZIP of approved rounds."""
+    import asyncio
+    from datetime import datetime
+
+    from pptx import Presentation
+    from docx import Document
+
+    from app.portal import assistant
+    from app.services.zipper import build_zip
+
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[1])
+    s.shapes.title.text = "System Architecture"
+    s.placeholders[1].text = "React frontend talks to a FastAPI backend"
+    buf = io.BytesIO(); prs.save(buf); deck = buf.getvalue()
+    doc = Document(); doc.add_heading("1. Introduction", 1); doc.add_paragraph("Attendance is marked by face recognition.")
+    buf = io.BytesIO(); doc.save(buf); report = buf.getvalue()
+    project = build_zip({"README.md": "# Smart Attendance\nRun docker compose up", "backend/app.py": "def mark_attendance(student):\n    return True\n"}, "smart")
+    blobs = {"k/deck": deck, "k/report": report, "k/zip": project, "k/secret_deck": deck}
+
+    class FakeStorage:
+        async def get(self, key):
+            return blobs[key]
+
+    assistant.get_storage = lambda: FakeStorage()
+    ref = lambda key, name: {"key": key, "name": name, "size": 1}
+    reviews = {k: empty_review() for k in STAGE_KEYS}
+    reviews["zeroth"].update(status="approved", approved_at=datetime(2026, 12, 1), outputs={"ppt": ref("k/deck", "z.pptx")})
+    reviews["second"].update(status="approved", outputs={"report": ref("k/report", "r.docx"), "zip": ref("k/zip", "p.zip")})
+    reviews["first"].update(status="submitted", outputs={"ppt": ref("k/secret_deck", "f.pptx")})  # not released yet
+    team = {"_id": "t1", "title": "Smart Attendance", "members": [{"name": "Priya", "roll": "21CS01"}], "reviews": reviews,
+            "features": [{"id": "c0", "text": "Face recognition sign-in", "own": False, "removed": False}]}
+
+    assert [r["label"] for r in assistant.released(team)] == ["Zeroth Review", "Second Review"]
+    context, files = asyncio.run(assistant.build_context(team))
+    assert "System Architecture" in context and "face recognition" in context and "backend/app.py" in context
+    assert "Face recognition sign-in" in context and "First Review: submitted" in context
+    assert "k/secret_deck" not in str(assistant._text_cache.keys())   # the unapproved deck was never read
+
+    out, err = assistant.run_tool("read_project_file", {"path": "./backend/app.py"}, files)
+    assert not err and "mark_attendance" in out
+    out, err = assistant.run_tool("search_project", {"query": "MARK_ATT"}, files)
+    assert not err and out.startswith("backend/app.py:1:")
+    assert assistant.run_tool("read_project_file", {"path": "missing.py"}, files)[1]
+
+    # nothing released: no files, and the context says the code isn't available yet
+    bare = {**team, "reviews": {k: empty_review() for k in STAGE_KEYS}}
+    context, files = asyncio.run(assistant.build_context(bare))
+    assert files == {} and "has not been released" in context
+
+    hist = assistant._history(assistant.AssistantRequest(messages=[
+        {"role": "assistant", "content": "Hi!"}, {"role": "user", "content": "What is my project?"}]))
+    assert hist == [{"role": "user", "content": "What is my project?"}]
+
+
+def test_counsellor_notification_payload():
+    """Submitting a review tells the CRM in the background; nothing is sent without the integration."""
+    import asyncio
+
+    from app import crm
+
+    sent = []
+
+    async def fake_post(payload):
+        sent.append(payload)
+
+    crm._post_notify = fake_post
+    team = {"crm_lead_id": "L1", "phone": "9876543210", "title": "T", "members": [{"name": "Priya"}]}
+
+    class On:
+        crm_api_url = "http://crm"
+        def crm_enabled(self):
+            return True
+
+    class Off(On):
+        def crm_enabled(self):
+            return False
+
+    async def go(settings, t):
+        crm.get_settings = lambda: settings
+        crm.notify_counsellor(t, "review_submitted", review="First Review", note="")
+        await asyncio.sleep(0)
+
+    asyncio.run(go(Off(), team))
+    asyncio.run(go(On(), {**team, "crm_lead_id": None}))   # not linked to a lead or counsellor
+    assert sent == []
+    asyncio.run(go(On(), team))
+    assert sent and sent[0]["event"] == "review_submitted" and sent[0]["lead_id"] == "L1" and sent[0]["student"] == "Priya"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

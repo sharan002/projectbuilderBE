@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # When running locally (outside Docker), load .env into os.environ so the Anthropic SDK
@@ -38,9 +39,10 @@ WEB_SEARCH_USD_PER_REQUEST = 0.01
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # MongoDB
-    mongo_url: str = "mongodb://localhost:27017"
-    mongo_db: str = "ai_project_builder"
+    # MongoDB. MONGO_URI (MONGO_URL also accepted) is the connection string. MONGO_DB empty = the
+    # database named in the URI, else "ai_project_builder" (see mongo_database()).
+    mongo_url: str = Field("mongodb://localhost:27017", validation_alias=AliasChoices("mongo_uri", "mongo_url"))
+    mongo_db: str = ""
 
     # Claude. Credentials come from ANTHROPIC_API_KEY (read by the SDK itself).
     claude_model: str = "claude-opus-5-5"
@@ -116,6 +118,12 @@ class Settings(BaseSettings):
     # Generated reports are planned to reach at least this many pages (A4, 12 pt, 1.5 line spacing).
     report_min_pages: int = 50
 
+    # Project assistant (chatbot in the student portal). Empty model = PORTAL_MODEL / CLAUDE_MODEL.
+    assistant_model: str = ""
+    assistant_effort: str = "medium"
+    # Questions one team can ask per hour.
+    assistant_hourly_limit: int = 60
+
     # Counsellors (signed in here or through the CRM) can't download team files or project ZIPs;
     # they check them with Preview. CRM admins can always download. Set true to allow counsellors.
     counsellor_downloads: bool = False
@@ -151,6 +159,17 @@ class Settings(BaseSettings):
 
     def student_gate_enabled(self) -> bool:
         return self.crm_enabled() and self.crm_gate_students and bool(self.crm_api_url.strip())
+
+    def mongo_database(self) -> str:
+        if self.mongo_db.strip():
+            return self.mongo_db.strip()
+        try:
+            from pymongo.uri_parser import parse_uri
+
+            name = parse_uri(self.mongo_url).get("database")
+        except Exception:
+            name = None
+        return name or "ai_project_builder"
 
     def content_model(self) -> str:
         return self.portal_model or self.claude_model

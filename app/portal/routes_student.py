@@ -11,14 +11,14 @@ from pymongo.errors import DuplicateKeyError
 
 from ..auth import clear_session, require_student, set_session
 from ..config import get_settings
-from ..crm import require_fyp_lead
+from ..crm import notify_counsellor, require_fyp_lead
 from ..db import get_db
 from ..storage import file_ref, get_storage
 from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate, features_editable,
                      read_upload, review_rules, student_view)
 from .service import get_team, now, review_template, set_review, start_new_modification, submit_modification
 from .stages import BY_KEY, MOD_KEY, STAGE_KEYS, empty_review
-from . import suggest
+from . import assistant, suggest
 
 router = APIRouter(prefix="/api")
 
@@ -347,7 +347,23 @@ async def submit_review(key: str, team: dict = Depends(current_team)):
         await submit_modification(team)
     else:
         await set_review(team["_id"], key, {"status": "submitted", "submitted_at": now(), "counsellor_note": ""})
-    return student_view(await get_team(team["_id"]))
+    fresh = await get_team(team["_id"])
+    review = fresh["reviews"][key]
+    if key == MOD_KEY:
+        notify_counsellor(fresh, "modification_requested", added=review.get("request_added") or [],
+                          removed=review.get("request_removed") or [], note=review.get("student_note") or "",
+                          request_no=review.get("request_no"))
+    else:
+        notify_counsellor(fresh, "review_submitted", review=st["label"], note=review.get("student_note") or "")
+    return student_view(fresh)
+
+
+@router.post("/student/me/assistant")
+async def ask_assistant(body: assistant.AssistantRequest, team: dict = Depends(current_team)):
+    """The project assistant's answer to the team's latest question -> {reply}.
+
+    body.messages is the conversation so far (oldest first, ending with the team's question)."""
+    return await assistant.answer(team, body)
 
 
 @router.post("/student/me/modifications/new")
