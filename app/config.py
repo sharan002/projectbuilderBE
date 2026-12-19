@@ -39,9 +39,9 @@ WEB_SEARCH_USD_PER_REQUEST = 0.01
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # MongoDB. MONGO_URI (MONGO_URL also accepted) is the connection string. MONGO_DB empty = the
-    # database named in the URI, else "ai_project_builder" (see mongo_database()).
-    mongo_url: str = Field("mongodb://localhost:27017", validation_alias=AliasChoices("mongo_uri", "mongo_url"))
+    # MongoDB connection string: MONGO_URL, or MONGO_URI when MONGO_URL is not set.
+    # Database: MONGO_DB, or "ai_project_builder" when MONGO_DB is unset or empty (see mongo_database()).
+    mongo_url: str = Field("mongodb://localhost:27017", validation_alias=AliasChoices("mongo_url", "mongo_uri"))
     mongo_db: str = ""
 
     # Claude. Credentials come from ANTHROPIC_API_KEY (read by the SDK itself).
@@ -161,15 +161,7 @@ class Settings(BaseSettings):
         return self.crm_enabled() and self.crm_gate_students and bool(self.crm_api_url.strip())
 
     def mongo_database(self) -> str:
-        if self.mongo_db.strip():
-            return self.mongo_db.strip()
-        try:
-            from pymongo.uri_parser import parse_uri
-
-            name = parse_uri(self.mongo_url).get("database")
-        except Exception:
-            name = None
-        return name or "ai_project_builder"
+        return self.mongo_db.strip() or "ai_project_builder"
 
     def content_model(self) -> str:
         return self.portal_model or self.claude_model
