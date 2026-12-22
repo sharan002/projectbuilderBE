@@ -46,6 +46,8 @@ class Registration(BaseModel):
 
 class Login(BaseModel):
     phone: str = Field(pattern=PHONE)
+    # Required while the CRM integration is on (the password the CRM sent on WhatsApp); ignored without it.
+    password: str = Field(default="", max_length=128)
 
 
 class ProjectEdit(BaseModel):

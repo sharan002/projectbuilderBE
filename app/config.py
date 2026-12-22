@@ -157,6 +157,11 @@ class Settings(BaseSettings):
             return False
         return not self.crm_enabled()
 
+    def student_passwords_enabled(self) -> bool:
+        """Students sign in with phone + password sent by the CRM (and register only after signing in)
+        while the CRM integration is on. Without the CRM: public registration and phone-only sign-in."""
+        return self.crm_enabled()
+
     def student_gate_enabled(self) -> bool:
         return self.crm_enabled() and self.crm_gate_students and bool(self.crm_api_url.strip())
 

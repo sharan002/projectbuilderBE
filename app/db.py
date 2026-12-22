@@ -28,6 +28,8 @@ async def init_db() -> None:
     await db.catalog.create_index([("domain", ASCENDING), ("title", ASCENDING)])
     # CRM integration: one team per CRM lead; single sign-on tokens are single-use.
     await db.teams.create_index([("crm_lead_id", ASCENDING)], sparse=True)
+    # student sign-in accounts (_id = phone), created by the CRM when a lead enters the Final Year Project flow
+    await db.student_accounts.create_index([("lead_id", ASCENDING)], sparse=True)
     await db.sso_nonces.create_index([("at", ASCENDING)], expireAfterSeconds=3600)
     # AI project suggestions before sign-in: one allowance per browser, removed once its window ends.
     await db.idea_quota.create_index([("reset_at", ASCENDING)], expireAfterSeconds=0)

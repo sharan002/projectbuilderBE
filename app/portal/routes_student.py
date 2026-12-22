@@ -18,16 +18,48 @@ from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpd
                      read_upload, review_rules, student_view)
 from .service import get_team, now, review_template, set_review, start_new_modification, submit_modification
 from .stages import BY_KEY, MOD_KEY, STAGE_KEYS, empty_review
-from . import assistant, suggest
+from . import accounts, assistant, suggest
 
 router = APIRouter(prefix="/api")
 
 
-async def current_team(session: dict = Depends(require_student)) -> dict:
-    team = await get_db().teams.find_one({"_id": session["sub"]})
+ACCOUNT_SUB = "acct:"  # session subject of a student who signed in but has not registered a project yet
+
+
+async def resolve_session(session: dict) -> tuple[dict | None, str | None]:
+    """(account, team id) behind a student session. The subject is the team id, or "acct:<phone>" until
+    the team is registered; the account is None for phone-only sign-in (no CRM integration)."""
+    sub = str(session.get("sub") or "")
+    if sub.startswith(ACCOUNT_SUB):
+        acc = await accounts.get(sub[len(ACCOUNT_SUB):])
+        if not acc:
+            raise HTTPException(401, "Your account was not found. Sign in again.")
+        team = await accounts.team_for(acc)
+        return acc, team["_id"] if team else None
+    team = await get_db().teams.find_one({"_id": sub}, {"_id": 1, "phone": 1})
     if not team:
         raise HTTPException(401, "Your team was not found. Sign in again.")
-    return await get_team(team["_id"])
+    return await accounts.get(session.get("ph") or team.get("phone", "")), team["_id"]
+
+
+async def current_team(session: dict = Depends(require_student)) -> dict:
+    _, team_id = await resolve_session(session)
+    if not team_id:
+        raise HTTPException(409, "Register your project first.")
+    return await get_team(team_id)
+
+
+async def session_state(acc: dict | None, team_id: str | None) -> dict:
+    """{account, team}: team is None until the student registers their project."""
+    return {"account": accounts.view(acc), "team": student_view(await get_team(team_id)) if team_id else None}
+
+
+def start_session(response: Response, acc: dict | None, team: dict | None) -> None:
+    name = ((team or {}).get("members") or [{}])[0].get("name", "") or (acc or {}).get("name", "")
+    if team:
+        set_session(response, "student", team["_id"], name, {"ph": acc["_id"]} if acc else None)
+    else:
+        set_session(response, "student", ACCOUNT_SUB + acc["_id"], name, {"ph": acc["_id"]})
 
 
 def stage_or_404(key: str) -> dict:
@@ -152,24 +184,67 @@ def crm_fields(lead: dict | None) -> dict:
     return {"crm_lead_id": str(lead.get("id") or "") or None, "crm_counsellor": lead.get("counsellor") or None}
 
 
+@router.get("/student/auth")
+async def auth_mode():
+    """How students sign in: with passwords (sent by the CRM on WhatsApp; registration only after sign-in)
+    or with the phone number alone (public registration)."""
+    return {"passwords": get_settings().student_passwords_enabled()}
+
+
 @router.post("/student/register", status_code=201)
-async def register(body: Registration, response: Response):
-    lead = await require_fyp_lead(body.phone)
-    team = await create_team(body, crm_fields(lead))
-    set_session(response, "student", team["_id"], team["members"][0]["name"])
+async def register(body: Registration, request: Request, response: Response):
+    if not get_settings().student_passwords_enabled():
+        lead = await require_fyp_lead(body.phone)
+        team = await create_team(body, crm_fields(lead))
+        set_session(response, "student", team["_id"], team["members"][0]["name"])
+        return student_view(await get_team(team["_id"]))
+    # Passwords: the student signed in with the password the CRM sent, and registers for that phone number.
+    session = await require_student(request)
+    acc, team_id = await resolve_session(session)
+    if team_id:
+        raise HTTPException(409, "Your project is already registered.")
+    if not acc:
+        raise HTTPException(401, "Please sign in.")
+    phone = acc["_id"]
+    lead = await require_fyp_lead(phone)
+    link = crm_fields(lead) or {"crm_lead_id": acc.get("lead_id"), "crm_counsellor": acc.get("counsellor")}
+    team = await create_team(body.model_copy(update={"phone": phone}), link)
+    start_session(response, acc, team)
     return student_view(await get_team(team["_id"]))
 
 
 @router.post("/student/login")
 async def login(body: Login, response: Response):
-    team = await get_db().teams.find_one({"phone": body.phone}, {"members": 1, "crm_lead_id": 1})
-    if not team:
-        raise HTTPException(404, "We couldn't find a team registered with this number.")
+    """Without passwords: -> the team. With passwords: -> {account, team} (team None until registered)."""
+    if not get_settings().student_passwords_enabled():
+        team = await get_db().teams.find_one({"phone": body.phone}, {"members": 1, "crm_lead_id": 1})
+        if not team:
+            raise HTTPException(404, "We couldn't find a team registered with this number.")
+        lead = await require_fyp_lead(body.phone)
+        if lead and str(lead.get("id") or "") and team.get("crm_lead_id") != str(lead["id"]):
+            await get_db().teams.update_one({"_id": team["_id"]}, {"$set": crm_fields(lead)})
+        set_session(response, "student", team["_id"], (team.get("members") or [{}])[0].get("name", ""))
+        return student_view(await get_team(team["_id"]))
+
+    if not body.password:
+        raise HTTPException(400, "Enter the password sent to you on WhatsApp.")
+    acc = await accounts.check_login(body.phone, body.password)
     lead = await require_fyp_lead(body.phone)
-    if lead and str(lead.get("id") or "") and team.get("crm_lead_id") != str(lead["id"]):
+    if lead and str(lead.get("id") or "") and acc.get("lead_id") != str(lead["id"]):
+        await accounts.coll().update_one({"_id": acc["_id"]}, {"$set": {"lead_id": str(lead["id"])}})
+        acc["lead_id"] = str(lead["id"])
+    found = await accounts.team_for(acc)
+    team = await get_db().teams.find_one({"_id": found["_id"]}, {"members": 1, "crm_lead_id": 1}) if found else None
+    if team and lead and str(lead.get("id") or "") and team.get("crm_lead_id") != str(lead["id"]):
         await get_db().teams.update_one({"_id": team["_id"]}, {"$set": crm_fields(lead)})
-    set_session(response, "student", team["_id"], (team.get("members") or [{}])[0].get("name", ""))
-    return student_view(await get_team(team["_id"]))
+    start_session(response, acc, team)
+    return await session_state(acc, team["_id"] if team else None)
+
+
+@router.get("/student/session")
+async def student_session(session: dict = Depends(require_student)):
+    """The signed-in student: {account (None for phone-only sign-in), team (None until registered)}."""
+    return await session_state(*(await resolve_session(session)))
 
 
 @router.post("/student/logout")

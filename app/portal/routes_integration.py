@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from ..auth import require_integration
 from ..config import get_settings
 from ..db import get_db
+from . import accounts
 from .common import Registration, team_summary
 from .routes_counsellor import _team_detail
 from .routes_student import create_team
@@ -53,6 +54,8 @@ class LeadRef(BaseModel):
 
 class Lookup(BaseModel):
     leads: list[LeadRef] = Field(max_length=2000)
+    # The CRM sets this only for its admins: they see each student's password.
+    with_passwords: bool = False
 
 
 @router.post("/teams/lookup")
@@ -76,7 +79,47 @@ async def lookup(body: Lookup):
         for k in STAGE_KEYS:
             t.setdefault("reviews", {}).setdefault(k, empty_review())
         out[lead_id] = team_summary(t)
-    return {"teams": out}
+    return {"teams": out, "accounts": await accounts.for_leads(ids, body.with_passwords)}
+
+
+# ---------------------------------------------------------------- student sign-in accounts
+
+
+class AccountIn(BaseModel):
+    """The sign-in account for a lead's student; password is used only when the account is new."""
+    lead_id: str = Field(min_length=1, max_length=64)
+    phone: str = Field(min_length=10, max_length=40)
+    password: str = Field(min_length=6, max_length=15)  # WhatsApp authentication templates take at most 15
+    name: str = Field(default="", max_length=200)
+    email: str = Field(default="", max_length=200)
+    counsellor: str = Field(default="", max_length=120)
+
+
+@router.post("/students/accounts")
+async def ensure_account(body: AccountIn):
+    """-> {created, password, account}. An existing account keeps its (permanent) password, which is
+    returned so the CRM can WhatsApp it again."""
+    phone = phone10(body.phone)
+    if not phone:
+        raise HTTPException(400, "The lead has no valid 10-digit phone number.")
+    created, acc = await accounts.ensure(phone=phone, password=body.password, lead_id=body.lead_id, name=body.name,
+                                         email=body.email, counsellor=body.counsellor)
+    return {"created": created, "password": acc.get("password", ""), "account": accounts.view(acc)}
+
+
+class SentIn(BaseModel):
+    ok: bool
+    error: str = Field(default="", max_length=500)
+
+
+@router.post("/students/accounts/{phone}/sent")
+async def account_sent(phone: str, body: SentIn):
+    """The CRM reports whether the WhatsApp message with the password went out."""
+    phone = phone10(phone)
+    if not phone or not await accounts.get(phone):
+        raise HTTPException(404, "Account not found")
+    await accounts.mark_sent(phone, body.ok, body.error)
+    return {"account": accounts.view(await accounts.get(phone))}
 
 
 class TeamForLead(Registration):
@@ -86,7 +129,7 @@ class TeamForLead(Registration):
 
 @router.post("/teams", status_code=201)
 async def create_for_lead(body: TeamForLead):
-    """A counsellor sets up the team for a lead from the CRM; the students then sign in with the phone number."""
+    """A counsellor sets up the team for a lead from the CRM; the students then sign in to it."""
     db = get_db()
     if await db.teams.find_one({"crm_lead_id": body.lead_id}, {"_id": 1}):
         raise HTTPException(409, "This lead already has a team.")

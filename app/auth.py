@@ -1,4 +1,5 @@
-"""Sign-in for counsellors (username + password, or the CRM) and student teams (registered phone number).
+"""Sign-in for counsellors (username + password, or the CRM) and students (phone number, plus the password
+the CRM sends on WhatsApp while the CRM integration is on; see portal/accounts.py).
 
 Sessions are HMAC-signed cookies, one per role, so a counsellor and a student can be signed in
 in the same browser. Cookies work for plain links (downloads) and EventSource streams too.
@@ -152,7 +153,7 @@ def verify_crm_token(token: str | None) -> dict | None:
 async def require_student(request: Request) -> dict:
     payload = session(request, "student")
     if not payload:
-        raise HTTPException(401, "Sign in with your team's phone number.")
+        raise HTTPException(401, "Please sign in.")
     return payload
 
 
