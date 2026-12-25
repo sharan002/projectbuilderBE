@@ -144,6 +144,20 @@ async def create_for_lead(body: TeamForLead):
     return await _team_detail(team["_id"])
 
 
+class ConfirmIn(BaseModel):
+    lead_id: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/teams/confirm")
+async def confirm_registration(body: ConfirmIn):
+    """A CRM admin confirmed the payment of a student who registered through the public form: their team
+    stops waiting, so the student can sign in (the CRM sends the password). -> {confirmed: teams unlocked}"""
+    res = await get_db().teams.update_many(
+        {"crm_lead_id": body.lead_id, "awaiting_confirmation": True},
+        {"$set": {"awaiting_confirmation": False, "registration_confirmed_at": now(), "updated_at": now()}})
+    return {"confirmed": res.modified_count}
+
+
 @router.get("/teams/{team_id}/owner")
 async def owner(team_id: str):
     team = await db_team(team_id)

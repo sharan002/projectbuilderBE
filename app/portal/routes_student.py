@@ -11,7 +11,7 @@ from pymongo.errors import DuplicateKeyError
 
 from ..auth import clear_session, require_student, set_session
 from ..config import get_settings
-from ..crm import notify_counsellor, require_fyp_lead
+from ..crm import apply_lead, notify_counsellor, require_fyp_lead
 from ..db import get_db
 from ..storage import file_ref, get_storage
 from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate, features_editable,
@@ -213,9 +213,56 @@ async def register(body: Registration, request: Request, response: Response):
     return student_view(await get_team(team["_id"]))
 
 
+# ---------------------------------------------------------------- public registration form (before sign-in)
+
+# A team registered through the form waits (awaiting_confirmation) until a CRM admin confirms the student's
+# payment in the Final Year Project tab ("Unpaid"); the CRM then sends the sign-in password on WhatsApp.
+AWAITING = ("Your registration has been received. You can sign in once our team confirms it: "
+            "your password will be sent to you on WhatsApp.")
+_apply_limit = suggest.RateLimiter(30, 3600)   # per IP address (a college lab shares one)
+_apply_global = suggest.RateLimiter(300, 3600)  # everyone together
+
+
+@router.post("/student/apply", status_code=201)
+async def apply(body: Registration, request: Request):
+    """The public registration form: the project (suggested, catalogue or their own) and the team details.
+
+    The CRM moves (or creates) the student's lead into Final Year Project as "Unpaid" and the team is saved
+    here, awaiting confirmation: the student can't sign in until a CRM admin confirms the payment."""
+    s = get_settings()
+    if not (s.crm_enabled() and s.crm_api_url.strip()):
+        raise HTTPException(503, "Registration through this form isn't open right now. Please contact your counsellor.")
+    if not _apply_limit.allow(_client_ip(request)) or not _apply_global.allow("all"):
+        raise HTTPException(429, "Many registrations are coming in right now. Please try again in a few minutes.")
+    if not body.catalog_id and not body.own:
+        raise HTTPException(400, "Choose a project or describe your own.")
+    db = get_db()
+    existing = await db.teams.find_one({"phone": body.phone}, {"awaiting_confirmation": 1})
+    if existing:
+        raise HTTPException(409, AWAITING if existing.get("awaiting_confirmation")
+                            else "This phone number is already registered. Please sign in.")
+    title = body.own.title if body.own else ""
+    if body.catalog_id:
+        entry = await db.catalog.find_one({"_id": body.catalog_id, "published": True}, {"title": 1})
+        if not entry:
+            raise HTTPException(400, "This project is no longer available. Choose another one.")
+        title = entry["title"]
+    lead = await apply_lead({
+        "phone": body.phone, "name": body.members[0].name.strip(), "email": body.email.strip(),
+        "college": body.college.strip(), "degree": body.degree.strip(), "department": body.department.strip(),
+        "title": title.strip(), "members": len(body.members),
+    })
+    if await db.teams.find_one({"crm_lead_id": str(lead["id"])}, {"_id": 1}):
+        raise HTTPException(409, "This student already has a registered project. Please sign in.")
+    team = await create_team(body, {**crm_fields(lead), "awaiting_confirmation": True, "applied_at": now()})
+    return {"ok": True, "phone": team["phone"], "title": team["title"], "name": team["members"][0]["name"]}
+
+
 @router.post("/student/login")
 async def login(body: Login, response: Response):
     """Without passwords: -> the team. With passwords: -> {account, team} (team None until registered)."""
+    if await get_db().teams.find_one({"phone": body.phone, "awaiting_confirmation": True}, {"_id": 1}):
+        raise HTTPException(403, AWAITING)
     if not get_settings().student_passwords_enabled():
         team = await get_db().teams.find_one({"phone": body.phone}, {"members": 1, "crm_lead_id": 1})
         if not team:

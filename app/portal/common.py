@@ -235,6 +235,8 @@ def team_summary(team: dict) -> dict:
         "lead": lead.get("name", ""), "members": len(team.get("members", [])), "phone": team["phone"],
         "college": team.get("college", ""), "confirmed": team.get("confirmed", False), "own": team.get("own", False),
         "builder_project_id": team.get("builder_project_id"), "crm_lead_id": team.get("crm_lead_id"), "reviews": reviews,
+        # registered through the public form and not confirmed (paid) yet in the CRM: no sign-in
+        "awaiting_confirmation": bool(team.get("awaiting_confirmation")),
         "waiting": [k for k in STAGE_KEYS if team["reviews"][k]["status"] == "submitted"],
         "modifications": {"count": modification_count(team), "status": mod["status"],
                           "request_status": mod.get("request_status"),

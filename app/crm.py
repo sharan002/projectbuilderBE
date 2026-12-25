@@ -47,6 +47,31 @@ async def find_fyp_lead(phone: str) -> dict | None:
     return data.get("lead") if data.get("found") else None
 
 
+async def apply_lead(details: dict) -> dict:
+    """Public registration form: the CRM finds the lead for this phone number (or creates one), puts it in
+    the Final Year Project flow as "Unpaid" (no sign-in until an admin confirms the payment) and returns
+    {"id", "name", "email", "counsellor"}. The CRM's own refusals (already enrolled, ...) come back as is."""
+    s = get_settings()
+    url = s.crm_api_url.rstrip("/") + "/internal/fyp/apply"
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            res = await client.post(url, json=details, headers={"x-fyp-secret": s.crm_integration_secret.strip()})
+    except httpx.HTTPError as e:
+        log.warning("CRM apply failed: %s", e)
+        raise HTTPException(503, "We couldn't save your registration right now. Please try again in a minute.")
+    data = None
+    try:
+        data = res.json()
+    except ValueError:
+        pass
+    if res.status_code in (400, 409) and isinstance(data, dict) and data.get("message"):
+        raise HTTPException(res.status_code, str(data["message"]))
+    if res.status_code != 200 or not isinstance(data, dict) or not (data.get("lead") or {}).get("id"):
+        log.warning("CRM apply returned %s: %s", res.status_code, res.text[:200])
+        raise HTTPException(503, "We couldn't save your registration right now. Please try again in a minute.")
+    return data["lead"]
+
+
 async def require_fyp_lead(phone: str) -> dict | None:
     """With the gate on, the student's lead (or a 403). With the gate off, None."""
     if not get_settings().student_gate_enabled():
