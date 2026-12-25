@@ -11,7 +11,7 @@ from pymongo.errors import DuplicateKeyError
 
 from ..auth import clear_session, require_student, set_session
 from ..config import get_settings
-from ..crm import apply_lead, notify_counsellor, require_fyp_lead
+from ..crm import apply_lead, lead_exists, notify_counsellor, require_fyp_lead
 from ..db import get_db
 from ..storage import file_ref, get_storage
 from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate, features_editable,
@@ -223,6 +223,16 @@ _apply_limit = suggest.RateLimiter(30, 3600)   # per IP address (a college lab s
 _apply_global = suggest.RateLimiter(300, 3600)  # everyone together
 
 
+async def archive_team(team_id: str, reason: str) -> None:
+    """Move a team out of `teams` into `teams_archived` (kept, not deleted), freeing its phone number."""
+    db = get_db()
+    team = await db.teams.find_one({"_id": team_id})
+    if not team:
+        return
+    await db.teams_archived.replace_one({"_id": team_id}, {**team, "archived_at": now(), "archived_reason": reason}, upsert=True)
+    await db.teams.delete_one({"_id": team_id})
+
+
 @router.post("/student/apply", status_code=201)
 async def apply(body: Registration, request: Request):
     """The public registration form: the project (suggested, catalogue or their own) and the team details.
@@ -237,10 +247,14 @@ async def apply(body: Registration, request: Request):
     if not body.catalog_id and not body.own:
         raise HTTPException(400, "Choose a project or describe your own.")
     db = get_db()
-    existing = await db.teams.find_one({"phone": body.phone}, {"awaiting_confirmation": 1})
+    existing = await db.teams.find_one({"phone": body.phone}, {"awaiting_confirmation": 1, "crm_lead_id": 1})
     if existing:
-        raise HTTPException(409, AWAITING if existing.get("awaiting_confirmation")
-                            else "This phone number is already registered. Please sign in.")
+        if existing.get("awaiting_confirmation"):
+            raise HTTPException(409, AWAITING)
+        # The team's CRM lead was deleted (the enquiry was removed): the number is free to register again.
+        if not (existing.get("crm_lead_id") and not await lead_exists(str(existing["crm_lead_id"]))):
+            raise HTTPException(409, "This phone number is already registered. Please sign in.")
+        await archive_team(existing["_id"], "CRM lead deleted; the number registered again through the form")
     title = body.own.title if body.own else ""
     if body.catalog_id:
         entry = await db.catalog.find_one({"_id": body.catalog_id, "published": True}, {"title": 1})

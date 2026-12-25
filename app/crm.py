@@ -72,6 +72,23 @@ async def apply_lead(details: dict) -> dict:
     return data["lead"]
 
 
+async def lead_exists(lead_id: str) -> bool:
+    """Whether the CRM still has this lead (an admin may have deleted it). Raises 503 when the CRM can't be
+    reached, so a team is never treated as abandoned by mistake."""
+    s = get_settings()
+    url = s.crm_api_url.rstrip("/") + "/internal/fyp/lead-exists"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            res = await client.get(url, params={"id": lead_id}, headers={"x-fyp-secret": s.crm_integration_secret.strip()})
+        data = res.json() if res.status_code == 200 else None
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("CRM lead-exists check failed: %s", e)
+        data = None
+    if not isinstance(data, dict) or "exists" not in data:
+        raise HTTPException(503, "We couldn't save your registration right now. Please try again in a minute.")
+    return bool(data["exists"])
+
+
 async def require_fyp_lead(phone: str) -> dict | None:
     """With the gate on, the student's lead (or a 403). With the gate off, None."""
     if not get_settings().student_gate_enabled():
