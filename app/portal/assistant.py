@@ -221,6 +221,11 @@ def _team_section(team: dict) -> list[str]:
         f"department: {team.get('department') or 'not given'}; guide: {team.get('guide') or 'not given'}",
         f"Base papers uploaded: {', '.join(p.get('name', '') for p in team.get('papers') or []) or 'none'}",
     ]
+    shortlist = [c.get("title", "") for c in team.get("title_choices") or [] if c.get("title")]
+    if not team.get("title") and shortlist:
+        lines[0] = "Project title: not chosen yet (the team picks one of its shortlisted titles on the Project details page)"
+    if shortlist and not team.get("confirmed"):
+        lines += ["Titles the team shortlisted:", *[f"- {t}" for t in shortlist]]
     lines += ["Features:", *([f"- {f}" for f in active] or ["- (none yet)"])]
     if removed:
         lines += ["Features the team removed:", *[f"- {f}" for f in removed]]

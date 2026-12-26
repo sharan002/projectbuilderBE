@@ -24,6 +24,12 @@ class Member(BaseModel):
     roll: str = Field(min_length=1, max_length=40)
 
 
+class MemberDraft(BaseModel):
+    """A member as the team fills it in the portal: the roll number may still be missing."""
+    name: str = Field(min_length=1, max_length=120)
+    roll: str = Field(default="", max_length=40)
+
+
 class OwnProject(BaseModel):
     domain: str = Field(default="", max_length=120)  # optional: the team's own project may have none
     title: str = Field(min_length=3, max_length=200)
@@ -42,6 +48,45 @@ class Registration(BaseModel):
     department: str = Field(default="", max_length=200)
     guide: str = Field(default="", max_length=200)
     base_papers: int = Field(default=0, ge=0, le=20)
+
+
+MAX_CHOICES = 10  # titles a student can shortlist on the /choose-title form
+
+
+class TitleChoice(BaseModel):
+    """One shortlisted project: a suggested idea, or a catalogue project (catalog_id)."""
+    title: str = Field(min_length=3, max_length=200)
+    description: str = Field(default="", max_length=6000)
+    domain: str = Field(default="", max_length=120)
+    catalog_id: str | None = Field(default=None, max_length=64)
+
+
+class ChooseLead(BaseModel):
+    """Step 1 of the public form at /choose-title: the student's details. Saved as an "Unpaid" lead in the
+    CRM before any title is suggested, so the details are kept even if the student goes no further."""
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(pattern=PHONE)
+    college: str = Field(min_length=2, max_length=200)
+    degree: str = Field(min_length=1, max_length=80)
+    department: str = Field(min_length=2, max_length=200)
+    interest: str = Field(default="", max_length=120)  # field of interest (optional)
+
+
+class ChooseTitle(ChooseLead):
+    """The public form at /choose-title, sent: the student's details and the project titles they shortlisted.
+    They pick one of the titles and confirm it in the portal after signing in."""
+    choices: list[TitleChoice] = Field(min_length=1, max_length=MAX_CHOICES)
+
+
+class ChoicePick(BaseModel):
+    id: str = Field(min_length=1, max_length=40)
+
+
+class TeamDetails(BaseModel):
+    """The team's own details, filled in the portal until the topic is confirmed."""
+    members: list[MemberDraft] = Field(min_length=1, max_length=6)
+    guide: str = Field(default="", max_length=200)
+    email: str = Field(default="", max_length=200)
 
 
 class Login(BaseModel):
@@ -160,6 +205,11 @@ def student_view(team: dict) -> dict:
         "description": team.get("description", ""),
         "tech_stack": team.get("tech_stack", ""),
         "own": team.get("own", False),
+        "interest": team.get("interest", ""),
+        # the titles shortlisted on /choose-title; choice_id is the one the team picked (title is "" until then)
+        "title_choices": [{k: c.get(k) for k in ("id", "title", "description", "domain", "catalog_id")}
+                          for c in team.get("title_choices") or []],
+        "choice_id": team.get("choice_id"),
         "confirmed": team.get("confirmed", False),
         "confirmed_at": _iso(team.get("confirmed_at")),
         "features": team.get("features") or [],
@@ -222,6 +272,15 @@ def counsellor_view(team: dict) -> dict:
     return out
 
 
+def display_title(team: dict) -> str:
+    """The team's title, or (before they pick one of their shortlisted titles) a line naming the shortlist."""
+    if team.get("title"):
+        return team["title"]
+    titles = [c.get("title", "") for c in team.get("title_choices") or [] if c.get("title")]
+    text = f"Title not chosen yet: {' / '.join(titles)}" if titles else "Title not chosen yet"
+    return text if len(text) <= 200 else text[:199] + "…"
+
+
 def team_summary(team: dict) -> dict:
     reviews = {k: {"status": team["reviews"][k]["status"],
                    "jobs": {w: (j or {}).get("status") for w, j in (team["reviews"][k].get("jobs") or {}).items()
@@ -231,7 +290,9 @@ def team_summary(team: dict) -> dict:
     lead = (team.get("members") or [{}])[0]
     mod = team["reviews"][MOD_KEY]
     return {
-        "id": team["_id"], "title": team.get("title", ""), "domain": team.get("domain", ""),
+        "id": team["_id"], "title": display_title(team), "domain": team.get("domain", ""),
+        "title_chosen": bool(team.get("title")),
+        "title_choices": [c.get("title", "") for c in team.get("title_choices") or []],
         "lead": lead.get("name", ""), "members": len(team.get("members", [])), "phone": team["phone"],
         "college": team.get("college", ""), "confirmed": team.get("confirmed", False), "own": team.get("own", False),
         "builder_project_id": team.get("builder_project_id"), "crm_lead_id": team.get("crm_lead_id"), "reviews": reviews,

@@ -287,8 +287,10 @@ async def team_detail(team_id: str, _: dict = Depends(require_counsellor)):
 
 @router.patch("/counsellor/teams/{team_id}")
 async def edit_team(team_id: str, body: TeamEdit, _: dict = Depends(require_counsellor)):
-    await get_team(team_id)
+    team = await get_team(team_id)
     changes = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump(exclude_none=True).items()}
+    if changes.get("confirmed") is True and not (changes.get("title") or team.get("title")):
+        raise HTTPException(409, "The team hasn't chosen a project title yet. Set the title first, then confirm.")
     if "features" in changes:
         feats = []
         for f in changes["features"]:

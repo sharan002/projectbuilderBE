@@ -14,8 +14,8 @@ from ..config import get_settings
 from ..crm import apply_lead, lead_exists, notify_counsellor, require_fyp_lead
 from ..db import get_db
 from ..storage import file_ref, get_storage
-from .common import (FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate, features_editable,
-                     read_upload, review_rules, student_view)
+from .common import (ChoicePick, ChooseLead, ChooseTitle, FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate,
+                     TeamDetails, TitleChoice, features_editable, read_upload, review_rules, student_view)
 from .service import get_team, now, review_template, set_review, start_new_modification, submit_modification
 from .stages import BY_KEY, MOD_KEY, STAGE_KEYS, empty_review
 from . import accounts, assistant, suggest
@@ -133,17 +133,36 @@ async def registration_limits():
 # ---------------------------------------------------------------- registration and sign-in
 
 
+GONE = "This project is no longer available. Choose another one."
+
+
+def catalog_project(entry: dict) -> dict:
+    """Team project fields for a catalogue entry."""
+    return {"domain": entry["domain"], "title": entry["title"], "description": entry.get("description", ""),
+            "tech_stack": entry.get("tech_stack", ""), "catalog_id": entry["_id"], "own": False,
+            "features": [{"id": f"c{i}", "text": t, "own": False, "removed": False}
+                         for i, t in enumerate(entry.get("features", []))]}
+
+
+def choice_project(choice: dict) -> dict:
+    """Team project fields for a title shortlisted on /choose-title (catalogue ones are copied in full there)."""
+    if choice.get("catalog_id"):
+        return {"domain": choice.get("domain", ""), "title": choice["title"], "description": choice.get("description", ""),
+                "tech_stack": choice.get("tech_stack", ""), "catalog_id": choice["catalog_id"], "own": False,
+                "features": [{"id": f"c{i}", "text": t, "own": False, "removed": False}
+                             for i, t in enumerate(choice.get("features") or [])]}
+    return {"domain": choice.get("domain", ""), "title": choice["title"], "description": choice.get("description", ""),
+            "tech_stack": "", "catalog_id": None, "own": True, "features": []}
+
+
 async def create_team(body: Registration, extra: dict | None = None) -> dict:
     """Insert a new team from a registration (by the team itself, or by a counsellor in the CRM)."""
     db = get_db()
     if body.catalog_id:
         entry = await db.catalog.find_one({"_id": body.catalog_id, "published": True})
         if not entry:
-            raise HTTPException(400, "This project is no longer available. Choose another one.")
-        project = {"domain": entry["domain"], "title": entry["title"], "description": entry.get("description", ""),
-                   "tech_stack": entry.get("tech_stack", ""), "catalog_id": entry["_id"], "own": False,
-                   "features": [{"id": f"c{i}", "text": t, "own": False, "removed": False}
-                                for i, t in enumerate(entry.get("features", []))]}
+            raise HTTPException(400, GONE)
+        project = catalog_project(entry)
     elif body.own:
         project = {"domain": body.own.domain.strip(), "title": body.own.title.strip(),
                    "description": body.own.description.strip(), "tech_stack": body.own.tech_stack.strip(),
@@ -170,8 +189,12 @@ async def create_team(body: Registration, extra: dict | None = None) -> dict:
         "created_at": now(),
         "updated_at": now(),
     }
+    return await insert_team(team)
+
+
+async def insert_team(team: dict) -> dict:
     try:
-        await db.teams.insert_one(team)
+        await get_db().teams.insert_one(team)
     except DuplicateKeyError:
         raise HTTPException(409, "This phone number is already registered. Please sign in.")
     return team
@@ -233,43 +256,138 @@ async def archive_team(team_id: str, reason: str) -> None:
     await db.teams.delete_one({"_id": team_id})
 
 
-@router.post("/student/apply", status_code=201)
-async def apply(body: Registration, request: Request):
-    """The public registration form: the project (suggested, catalogue or their own) and the team details.
+def _line(text: str) -> str:
+    return " ".join((text or "").split())
 
-    The CRM moves (or creates) the student's lead into Final Year Project as "Unpaid" and the team is saved
-    here, awaiting confirmation: the student can't sign in until a CRM admin confirms the payment."""
+
+async def _shortlist(choices: list[TitleChoice]) -> list[dict]:
+    """The shortlisted titles as stored on the team, each with an id. Duplicates are dropped; catalogue
+    projects are copied from the catalogue (description, stack and features), not taken from the form."""
+    db = get_db()
+    out, seen = [], set()
+    for c in choices:
+        if c.catalog_id:
+            entry = await db.catalog.find_one({"_id": c.catalog_id, "published": True})
+            if not entry:
+                raise HTTPException(400, f"“{_line(c.title)}” is no longer available. Remove it and choose another one.")
+            item = {"title": entry["title"], "description": entry.get("description", ""), "domain": entry["domain"],
+                    "catalog_id": entry["_id"], "tech_stack": entry.get("tech_stack", ""),
+                    "features": list(entry.get("features", []))}
+        else:
+            title = _line(c.title)
+            if len(title) < 3:
+                raise HTTPException(422, "Every project title needs at least 3 characters.")
+            item = {"title": title, "description": c.description.strip(), "domain": _line(c.domain), "catalog_id": None}
+        if item["title"].lower() in seen:
+            continue
+        seen.add(item["title"].lower())
+        out.append({"id": f"t{len(out) + 1}", **item})
+    return out
+
+
+_details_limit = suggest.RateLimiter(60, 3600)   # step 1 of the form, per IP address
+_details_global = suggest.RateLimiter(600, 3600)  # everyone together
+
+
+def _form_open(request: Request, per_ip: suggest.RateLimiter, overall: suggest.RateLimiter) -> None:
     s = get_settings()
     if not (s.crm_enabled() and s.crm_api_url.strip()):
         raise HTTPException(503, "Registration through this form isn't open right now. Please contact your counsellor.")
-    if not _apply_limit.allow(_client_ip(request)) or not _apply_global.allow("all"):
+    if not per_ip.allow(_client_ip(request)) or not overall.allow("all"):
         raise HTTPException(429, "Many registrations are coming in right now. Please try again in a few minutes.")
-    if not body.catalog_id and not body.own:
-        raise HTTPException(400, "Choose a project or describe your own.")
-    db = get_db()
-    existing = await db.teams.find_one({"phone": body.phone}, {"awaiting_confirmation": 1, "crm_lead_id": 1})
-    if existing:
-        if existing.get("awaiting_confirmation"):
-            raise HTTPException(409, AWAITING)
-        # The team's CRM lead was deleted (the enquiry was removed): the number is free to register again.
-        if not (existing.get("crm_lead_id") and not await lead_exists(str(existing["crm_lead_id"]))):
-            raise HTTPException(409, "This phone number is already registered. Please sign in.")
-        await archive_team(existing["_id"], "CRM lead deleted; the number registered again through the form")
-    title = body.own.title if body.own else ""
-    if body.catalog_id:
-        entry = await db.catalog.find_one({"_id": body.catalog_id, "published": True}, {"title": 1})
-        if not entry:
-            raise HTTPException(400, "This project is no longer available. Choose another one.")
-        title = entry["title"]
-    lead = await apply_lead({
-        "phone": body.phone, "name": body.members[0].name.strip(), "email": body.email.strip(),
-        "college": body.college.strip(), "degree": body.degree.strip(), "department": body.department.strip(),
-        "title": title.strip(), "members": len(body.members),
+
+
+def _form_details(body: ChooseLead) -> dict:
+    """The student's details from the form, tidied (the field of interest is optional)."""
+    d = {"name": _line(body.name), "college": _line(body.college), "degree": _line(body.degree),
+         "department": _line(body.department), "interest": _line(body.interest)}
+    if not d["name"]:
+        raise HTTPException(422, "Enter your name.")
+    if len(d["college"]) < 2 or not d["degree"] or len(d["department"]) < 2:
+        raise HTTPException(422, "Fill in your college, degree and department.")
+    return d
+
+
+async def _registered_team(phone: str) -> dict | None:
+    """Refuses a phone number that already has a team here; returns the team when its CRM lead was deleted
+    (the enquiry was removed): the number is then free to register again."""
+    existing = await get_db().teams.find_one({"phone": phone}, {"awaiting_confirmation": 1, "crm_lead_id": 1})
+    if not existing:
+        return None
+    if existing.get("awaiting_confirmation"):
+        raise HTTPException(409, AWAITING)
+    if not (existing.get("crm_lead_id") and not await lead_exists(str(existing["crm_lead_id"]))):
+        raise HTTPException(409, "This phone number is already registered. Please sign in.")
+    return existing
+
+
+async def _save_lead(phone: str, d: dict, titles: list[str]) -> dict:
+    """The CRM finds (or creates) the student's lead and puts it in Final Year Project as "Unpaid"."""
+    return await apply_lead({
+        "phone": phone, "name": d["name"], "email": "", "college": d["college"], "degree": d["degree"],
+        "department": d["department"], "interest": d["interest"], "title": " / ".join(titles)[:500], "members": 1,
     })
+
+
+@router.post("/student/choose-title/details")
+async def save_details(body: ChooseLead, request: Request):
+    """Step 1 of the public form at /choose-title: the student's details, before any title is suggested.
+    The CRM saves them as an "Unpaid" lead right away, so the counsellors see the student even if they
+    never send the form. Sending the form (below) saves the lead again with the titles and the team."""
+    _form_open(request, _details_limit, _details_global)
+    d = _form_details(body)
+    await _registered_team(body.phone)  # a team whose CRM lead was deleted is archived when the form is sent
+    await _save_lead(body.phone, d, [])
+    return {"ok": True}
+
+
+@router.post("/student/choose-title", status_code=201)
+async def choose_title(body: ChooseTitle, request: Request):
+    """The public form at /choose-title: the student's details and the suggested titles they shortlisted.
+
+    The CRM moves (or creates) the student's lead into Final Year Project as "Unpaid" and the team is saved
+    here, awaiting confirmation: the student can't sign in until a CRM admin confirms the payment. In the
+    portal they then pick one of the shortlisted titles, add their team and confirm the topic."""
+    _form_open(request, _apply_limit, _apply_global)
+    d = _form_details(body)
+    name, college, degree, department, interest = d["name"], d["college"], d["degree"], d["department"], d["interest"]
+    choices = await _shortlist(body.choices)
+    db = get_db()
+    existing = await _registered_team(body.phone)
+    if existing:
+        await archive_team(existing["_id"], "CRM lead deleted; the number registered again through the form")
+    lead = await _save_lead(body.phone, d, [c["title"] for c in choices])
     if await db.teams.find_one({"crm_lead_id": str(lead["id"])}, {"_id": 1}):
         raise HTTPException(409, "This student already has a registered project. Please sign in.")
-    team = await create_team(body, {**crm_fields(lead), "awaiting_confirmation": True, "applied_at": now()})
-    return {"ok": True, "phone": team["phone"], "title": team["title"], "name": team["members"][0]["name"]}
+    # One title: it is already the team's project. Several: the team picks one in the portal (title "" until then).
+    project = choice_project(choices[0]) if len(choices) == 1 else {
+        "domain": "", "title": "", "description": "", "tech_stack": "", "catalog_id": None, "own": True, "features": []}
+    team = await insert_team({
+        "_id": uuid.uuid4().hex,
+        "phone": body.phone,
+        "email": "",
+        "members": [{"name": name, "roll": ""}],  # roll numbers and the other members are added in the portal
+        "college": college,
+        "degree": degree,
+        "department": department,
+        "guide": "",
+        "base_papers": 0,
+        "interest": interest,
+        **project,
+        "title_choices": choices,
+        "choice_id": choices[0]["id"] if len(choices) == 1 else None,
+        "confirmed": False,
+        "confirmed_at": None,
+        "papers": [],
+        "builder_project_id": None,
+        "reviews": {k: empty_review() for k in STAGE_KEYS},
+        **crm_fields(lead),
+        "awaiting_confirmation": True,
+        "applied_at": now(),
+        "created_at": now(),
+        "updated_at": now(),
+    })
+    return {"ok": True, "phone": team["phone"], "name": name, "titles": [c["title"] for c in choices]}
 
 
 @router.post("/student/login")
@@ -322,18 +440,60 @@ async def me(team: dict = Depends(current_team)):
 # ---------------------------------------------------------------- project topic
 
 
+LOCKED = "Your topic is confirmed and can no longer be changed. Ask your counsellor if it must change."
+CHOOSE_FIRST = "Choose one of the project titles you selected first."
+
+
 @router.patch("/student/me/project")
 async def edit_project(body: ProjectEdit, team: dict = Depends(current_team)):
     if team.get("confirmed"):
-        raise HTTPException(409, "Your topic is confirmed and can no longer be changed. Ask your counsellor if it must change.")
+        raise HTTPException(409, LOCKED)
+    if not team.get("title"):
+        raise HTTPException(409, CHOOSE_FIRST)
     await get_db().teams.update_one({"_id": team["_id"]}, {"$set": {
         "title": body.title.strip(), "description": body.description.strip(), "updated_at": now()}})
+    return student_view(await get_team(team["_id"]))
+
+
+@router.post("/student/me/choice")
+async def pick_choice(body: ChoicePick, team: dict = Depends(current_team)):
+    """Make one of the titles shortlisted on /choose-title the team's project (not confirmed yet). Picking
+    another title replaces the project, its features included; picking the same one again changes nothing."""
+    if team.get("confirmed"):
+        raise HTTPException(409, LOCKED)
+    choice = next((c for c in team.get("title_choices") or [] if c.get("id") == body.id), None)
+    if not choice:
+        raise HTTPException(404, "This project title is not one you selected.")
+    if team.get("choice_id") != choice["id"]:
+        await get_db().teams.update_one({"_id": team["_id"]}, {"$set": {
+            **choice_project(choice), "choice_id": choice["id"], "updated_at": now()}})
+    return student_view(await get_team(team["_id"]))
+
+
+def missing_rolls(team: dict) -> bool:
+    return any(not (m.get("name") or "").strip() or not (m.get("roll") or "").strip() for m in team.get("members") or [{}])
+
+
+@router.put("/student/me/team")
+async def edit_team_details(body: TeamDetails, team: dict = Depends(current_team)):
+    """Members (name and roll number), guide and email: editable until the topic is confirmed."""
+    if team.get("confirmed"):
+        raise HTTPException(409, "Your topic is confirmed, so your team details are locked. Ask your counsellor if they must change.")
+    members = [{"name": _line(m.name), "roll": _line(m.roll).upper()} for m in body.members]
+    if any(not m["name"] for m in members):
+        raise HTTPException(422, "Add a name for every member.")
+    await get_db().teams.update_one({"_id": team["_id"]}, {"$set": {
+        "members": members, "guide": _line(body.guide), "email": body.email.strip(), "updated_at": now()}})
     return student_view(await get_team(team["_id"]))
 
 
 @router.post("/student/me/confirm")
 async def confirm(team: dict = Depends(current_team)):
     if not team.get("confirmed"):
+        if not team.get("title"):
+            raise HTTPException(409, CHOOSE_FIRST)
+        if missing_rolls(team):
+            raise HTTPException(409, "Add the name and roll number of every team member before you confirm.")
         await get_db().teams.update_one({"_id": team["_id"]}, {"$set": {
             "confirmed": True, "confirmed_at": now(), "updated_at": now()}})
     return student_view(await get_team(team["_id"]))
@@ -346,6 +506,8 @@ async def confirm(team: dict = Depends(current_team)):
 async def save_features(body: FeaturesUpdate, team: dict = Depends(current_team)):
     if not features_editable(team):
         raise HTTPException(409, "Features are locked while your counsellor prepares this review.")
+    if not team.get("title"):
+        raise HTTPException(409, CHOOSE_FIRST)
     known = {f["id"]: f for f in team.get("features") or []}
     out, seen = [], set()
     for f in body.features:
@@ -366,6 +528,8 @@ async def save_features(body: FeaturesUpdate, team: dict = Depends(current_team)
 @router.get("/student/me/feature-suggestions")
 async def feature_suggestions(refresh: bool = False, team: dict = Depends(current_team)):
     """Feature ideas from the team's domain, title and description. Cached on the team until those change."""
+    if not team.get("title"):
+        return {"suggestions": []}  # no project yet: nothing to suggest features for
     key = suggest.feature_key(team)
     cached = team.get("feature_suggestions") or {}
     if not refresh and cached.get("key") == key and cached.get("items"):
