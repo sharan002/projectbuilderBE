@@ -14,7 +14,7 @@ from ..config import get_settings
 from ..crm import apply_lead, lead_exists, notify_counsellor, require_fyp_lead
 from ..db import get_db
 from ..storage import file_ref, get_storage
-from .common import (ChoicePick, ChooseLead, ChooseTitle, FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate,
+from .common import (ChoicePick, ChooseLead, ChooseTitle, ChooseTitleSignedIn, FeaturesUpdate, Login, ProjectEdit, Registration, ReviewUpdate,
                      TeamDetails, TitleChoice, features_editable, read_upload, review_rules, student_view)
 from .service import get_team, now, review_template, set_review, start_new_modification, submit_modification
 from .stages import BY_KEY, MOD_KEY, STAGE_KEYS, empty_review
@@ -350,7 +350,6 @@ async def choose_title(body: ChooseTitle, request: Request):
     portal they then pick one of the shortlisted titles, add their team and confirm the topic."""
     _form_open(request, _apply_limit, _apply_global)
     d = _form_details(body)
-    name, college, degree, department, interest = d["name"], d["college"], d["degree"], d["department"], d["interest"]
     choices = await _shortlist(body.choices)
     db = get_db()
     existing = await _registered_team(body.phone)
@@ -359,20 +358,29 @@ async def choose_title(body: ChooseTitle, request: Request):
     lead = await _save_lead(body.phone, d, [c["title"] for c in choices])
     if await db.teams.find_one({"crm_lead_id": str(lead["id"])}, {"_id": 1}):
         raise HTTPException(409, "This student already has a registered project. Please sign in.")
-    # One title: it is already the team's project. Several: the team picks one in the portal (title "" until then).
+    team = await insert_team(shortlist_team(body.phone, d, choices, {
+        **crm_fields(lead), "awaiting_confirmation": True, "applied_at": now()}))
+    return {"ok": True, "phone": team["phone"], "name": d["name"], "titles": [c["title"] for c in choices]}
+
+
+def shortlist_team(phone: str, d: dict, choices: list[dict], extra: dict, email: str = "") -> dict:
+    """A new team from the student's details and the titles they shortlisted (from _shortlist).
+
+    One title: it is already the team's project. Several: the team picks one in the portal (title "" until
+    then). Roll numbers and the other members are added in the portal before the topic is confirmed."""
     project = choice_project(choices[0]) if len(choices) == 1 else {
         "domain": "", "title": "", "description": "", "tech_stack": "", "catalog_id": None, "own": True, "features": []}
-    team = await insert_team({
+    return {
         "_id": uuid.uuid4().hex,
-        "phone": body.phone,
-        "email": "",
-        "members": [{"name": name, "roll": ""}],  # roll numbers and the other members are added in the portal
-        "college": college,
-        "degree": degree,
-        "department": department,
+        "phone": phone,
+        "email": email,
+        "members": [{"name": d["name"], "roll": ""}],
+        "college": d["college"],
+        "degree": d["degree"],
+        "department": d["department"],
         "guide": "",
         "base_papers": 0,
-        "interest": interest,
+        "interest": d["interest"],
         **project,
         "title_choices": choices,
         "choice_id": choices[0]["id"] if len(choices) == 1 else None,
@@ -381,13 +389,37 @@ async def choose_title(body: ChooseTitle, request: Request):
         "papers": [],
         "builder_project_id": None,
         "reviews": {k: empty_review() for k in STAGE_KEYS},
-        **crm_fields(lead),
-        "awaiting_confirmation": True,
-        "applied_at": now(),
+        **extra,
         "created_at": now(),
         "updated_at": now(),
-    })
-    return {"ok": True, "phone": team["phone"], "name": name, "titles": [c["title"] for c in choices]}
+    }
+
+
+@router.post("/student/me/choose-title", status_code=201)
+async def choose_title_signed_in(body: ChooseTitleSignedIn, request: Request, response: Response):
+    """The /choose-title form for a student who signed in with the password the CRM sent (a counsellor
+    moved the lead straight to Enrolled in Final Year Project) and has no team yet: their details and the
+    titles they shortlist. Nothing is sent to the CRM (the lead is already enrolled, not "Unpaid"); the
+    team is created signed in, and in the portal they pick one title, add the team and confirm the topic.
+    -> {account, team}."""
+    if not get_settings().student_passwords_enabled():
+        raise HTTPException(404, "Not found")
+    session = await require_student(request)
+    acc, team_id = await resolve_session(session)
+    if team_id:
+        raise HTTPException(409, "Your project is already registered.")
+    if not acc:
+        raise HTTPException(401, "Please sign in.")
+    phone = acc["_id"]
+    d = _form_details(body)
+    choices = await _shortlist(body.choices)
+    lead = await require_fyp_lead(phone)
+    link = crm_fields(lead) or {"crm_lead_id": acc.get("lead_id"), "crm_counsellor": acc.get("counsellor")}
+    if link.get("crm_lead_id") and await get_db().teams.find_one({"crm_lead_id": str(link["crm_lead_id"])}, {"_id": 1}):
+        raise HTTPException(409, "Your project is already registered.")
+    team = await insert_team(shortlist_team(phone, d, choices, link, email=acc.get("email", "")))
+    start_session(response, acc, team)
+    return await session_state(acc, team["_id"])
 
 
 @router.post("/student/login")

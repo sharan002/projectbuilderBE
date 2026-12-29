@@ -78,6 +78,17 @@ class ChooseTitle(ChooseLead):
     choices: list[TitleChoice] = Field(min_length=1, max_length=MAX_CHOICES)
 
 
+class ChooseTitleSignedIn(BaseModel):
+    """The /choose-title form for a signed-in student without a team (enrolled directly in the CRM): the
+    same details and shortlist, without the phone number (the sign-in's own)."""
+    name: str = Field(min_length=1, max_length=120)
+    college: str = Field(min_length=2, max_length=200)
+    degree: str = Field(min_length=1, max_length=80)
+    department: str = Field(min_length=2, max_length=200)
+    interest: str = Field(default="", max_length=120)
+    choices: list[TitleChoice] = Field(min_length=1, max_length=MAX_CHOICES)
+
+
 class ChoicePick(BaseModel):
     id: str = Field(min_length=1, max_length=40)
 
